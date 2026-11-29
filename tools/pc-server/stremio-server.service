@@ -1,0 +1,15 @@
+[Unit]
+Description=Stremio streaming server (headless)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.stremio-server
+Environment=APP_PATH=%h/.stremio-server
+Environment=FFMPEG_BIN=/usr/bin/ffmpeg
+Environment=FFPROBE_BIN=/usr/bin/ffprobe
+ExecStartPre=%h/.stremio-server/patch-server.sh
+ExecStart=/usr/share/stremio-service/stremio-runtime %h/.stremio-server/server-patched.js
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
