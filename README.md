@@ -61,6 +61,33 @@ Os plugins de IA do Kai (SVP, VapourSynth, Anime4K) ficam de fora porque a TV n�
 
 **Por que a TV não roda torrent sozinha?** A TV tem ~200 MB de armazenamento livre e ~180 MB de memória sobrando. Um torrent precisa guardar pedaços do vídeo, e o motor do Stremio precisa de um Node.js moderno que o webOS 3.x não tem. No PC isso é trivial; na TV, impossível.
 
+### Servidor sempre ligado num PC Linux (opcional)
+
+Em [`tools/pc-server/`](tools/pc-server/) fica uma configuração para o servidor do Stremio rodar sem janela, sempre ligado, num PC Linux com o pacote `stremio-service` instalado:
+
+- `stremio-server.service`: serviço de usuário do systemd que roda o servidor do pacote sem abrir o app.
+- `patch-server.sh`: antes de cada início, gera uma cópia do `server.js` do pacote com duas correções para a TV. A cópia é refeita a cada início, então as correções continuam valendo depois de atualizar o pacote.
+  - Conversão HLS parada aguenta 1 h. O padrão descarta em 120 s, e retomar depois de uma pausa longa falhava.
+  - As legendas saem do `master.m3u8`. O player do webOS trava ao pular no tempo com muitas faixas de legenda, e o app já busca as legendas sozinho.
+
+```sh
+mkdir -p ~/.stremio-server ~/.config/systemd/user
+cp tools/pc-server/patch-server.sh ~/.stremio-server/ && chmod +x ~/.stremio-server/patch-server.sh
+cp tools/pc-server/stremio-server.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now stremio-server
+loginctl enable-linger "$USER"   # continua rodando sem ninguém logado no PC
+```
+
+O serviço espera o pacote em `/usr/share/stremio-service/` e o `ffmpeg`/`ffprobe` em `/usr/bin/`. Ajuste os caminhos se for diferente.
+
+**Limite as conexões por torrent a 8** (vale para qualquer PC, com ou sem este serviço):
+
+```sh
+curl -X POST -H 'Content-Type: application/json' -d '{"btMaxConnections":8}' http://127.0.0.1:11470/settings
+```
+
+Com o padrão (55), o torrent tenta milhares de conexões curtas com pessoas que não respondem. Isso lota a tabela de conexões (NAT) do roteador ou da operadora, e a internet da casa toda fica lenta, mesmo com pouca banda em uso. Com 8 a internet fica normal, e o download costuma até ficar mais rápido.
+
 ## Instalação na TV
 
 Você vai precisar de um PC na mesma rede da TV e do arquivo `.ipk` da [última release](https://github.com/creachec/Stremio-Kai-Timeworn/releases/latest).
