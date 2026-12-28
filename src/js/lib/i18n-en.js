@@ -149,7 +149,6 @@ export const EN = {
   'parou em {time}': 'stopped at {time}',
   'Fontes': 'Sources',
   'Todos': 'All',
-  'Todos ▾': 'All ▾',
   'Buscando fontes nos addons...': 'Searching add-ons for sources...',
   'Nenhum addon de streams instalado (ex.: Torrentio). Instale pela sua conta Stremio.': 'No stream add-on installed (e.g. Torrentio). Install one in your Stremio account.',
   'Servidor do PC não conectado: só links diretos': 'PC server not connected: direct links only',

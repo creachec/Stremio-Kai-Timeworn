@@ -6,6 +6,7 @@ import { luna, hasLuna, closeHeavyBackgroundApps } from '../lib/luna.js';
 import * as subs from '../lib/subs.js';
 import * as substyle from '../lib/substyle.js';
 import * as store from '../lib/store.js';
+import { fixSymbols } from '../lib/glyphs.js';
 import { log } from '../lib/log.js';
 import { getText } from '../lib/http.js';
 import * as server from '../api/server.js';
@@ -57,11 +58,13 @@ function PlayerView(opts) {
   const bar = h('div.p-bar', { focusable: true, onSelect: () => togglePlay() }, [bufEl, posEl, knobEl, seekLabel]);
   const curTimeEl = h('span');
   const durEl = h('span');
+  // Em SVG: a fonte da TV não tem o símbolo ⏭ (virava um retângulo).
+  const ICON_NEXT = '<span class="ico"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M4 5l10 7-10 7V5zm11 0h3v14h-3V5z"/></svg></span>';
   const playBtn = h('div.btn', { focusable: true, onSelect: () => togglePlay() });
   const audioBtn = h('div.btn', { focusable: true, html: '<span class="ico">♫</span>' + t('Áudio'), onSelect: () => audioMenu() });
   const subsBtn = h('div.btn', { focusable: true, html: '<span class="ico">≡</span>' + t('Legendas'), onSelect: () => subsMenu() });
   const srcBtn = h('div.btn', { focusable: true, html: '<span class="ico">⇄</span>' + t('Fontes'), onSelect: () => sourcesMenu() });
-  const nextBtn = h('div.btn', { focusable: true, html: '<span class="ico">⏭</span>' + t('Próximo'), onSelect: () => playNext() });
+  const nextBtn = h('div.btn', { focusable: true, html: ICON_NEXT + t('Próximo'), onSelect: () => playNext() });
   const buttons = h('div.p-buttons', { 'data-group': '' }, [playBtn, audioBtn, subsBtn, srcBtn, nextBtn]);
   const spinner = h('div.p-center', null, h('div.spinner'));
   const msgEl = h('div.p-msg');
@@ -497,7 +500,7 @@ function PlayerView(opts) {
         doSkip();
         return;
       }
-      skipBtn.innerHTML = '<span class="ico">⏭</span>' + segLabel(seg);
+      skipBtn.innerHTML = ICON_NEXT + segLabel(seg);
       skipBox.classList.add('show');
       if (controlsOn) nav.focus(skipBtn, { noScroll: true });
     }
@@ -1132,8 +1135,8 @@ function PlayerView(opts) {
 
   function sourcesMenu() {
     const list = (opts.streams || []).map((s, i) => ({
-      label: ((s.name || s.addon || '') + '').replace(/\n/g, ' '),
-      sub: ((s.title || s.description || '') + '').replace(/\n/g, ' · '),
+      label: fixSymbols(s.name || s.addon).replace(/\n/g, ' '),
+      sub: fixSymbols(s.title || s.description).replace(/\n/g, ' · '),
       value: i,
       checked: s === stream,
     }));

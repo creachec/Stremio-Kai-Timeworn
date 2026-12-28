@@ -6,6 +6,7 @@ import * as stremio from '../api/stremio.js';
 import * as server from '../api/server.js';
 import * as hero from '../api/hero.js';
 import * as store from '../lib/store.js';
+import { fixSymbols } from '../lib/glyphs.js';
 import { toast, spinnerLine, menu, fmtTime } from '../ui.js';
 import * as router from '../router.js';
 import { openPlayer } from './player.js';
@@ -347,7 +348,7 @@ function DetailsView(type, id, opts) {
     streamsVideo = video;
     clear(panel);
     const head = isSeries() ? 'T' + video.season + 'E' + video.episode + ' · ' + (video.name || video.title || '') : t('Fontes');
-    const filterBtn = h('div.btn.small', { focusable: true, text: t('Todos ▾'), onSelect: () => filterMenu() });
+    const filterBtn = h('div.btn.small', { focusable: true, text: t('Todos') + ' ›', onSelect: () => filterMenu() });
     const speedBtn = h('div.btn.small', { focusable: true, text: '⚡ ' + t('Medir velocidade'), onSelect: () => measureSpeeds() });
     panel.appendChild(h('div.panel-head.stacked', { 'data-group': '' }, [h('h2', { text: head }), speedBtn, filterBtn]));
     const sub = h('div.panel-sub');
@@ -386,7 +387,7 @@ function DetailsView(type, id, opts) {
       sub.textContent = srv + (pendingCount > 0 ? '  ·  ' + t('{n} addon(s) ainda carregando', { n: pendingCount }) : '  ·  ' + t('{n} fontes', { n: all.length }));
       barFill.style.width = Math.round(((srcs.length - pendingCount) / srcs.length) * 100) + '%';
       const g = groups.find((x) => x.addon.transportUrl === filter);
-      filterBtn.textContent = (g ? g.addon.manifest.name : t('Todos')) + ' ▾';
+      filterBtn.textContent = (g ? g.addon.manifest.name : t('Todos')) + ' ›';
     }
 
     function firstVisibleItem() {
@@ -595,7 +596,7 @@ function DetailsView(type, id, opts) {
     function measureSpeeds() {
       if (measuring) {
         stopRequested = true;
-        speedBtn.textContent = '⏹ ' + t('Parando...');
+        speedBtn.textContent = '■ ' + t('Parando...');
         measureProgress();
         return;
       }
@@ -622,7 +623,7 @@ function DetailsView(type, id, opts) {
       run.queue = queue;
       run.inflight = [];
       run.shownSecs = Infinity;
-      speedBtn.textContent = '⏹ ' + t('Parar medição');
+      speedBtn.textContent = '■ ' + t('Parar medição');
       queue.forEach((el) => {
         delete el.__speed;
         setSpeedTag(el, t('na fila'));
@@ -734,8 +735,8 @@ function DetailsView(type, id, opts) {
         },
       },
       [
-        h('div.s-addon', { text: (s.name || s.addon || '').trim() }),
-        h('div.s-body', null, [h('div.s-title', { text: (s.title || s.description || '').trim().replace(/\u2699\uFE0F?/g, '·') }), h('div.s-tags', null, tags)]),
+        h('div.s-addon', { text: fixSymbols(s.name || s.addon).trim() }),
+        h('div.s-body', null, [h('div.s-title', { text: fixSymbols(s.title || s.description).trim() }), h('div.s-tags', null, tags)]),
       ]
     );
     item.__stream = s;
