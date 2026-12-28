@@ -80,13 +80,13 @@ loginctl enable-linger "$USER"   # continua rodando sem ninguém logado no PC
 
 O serviço espera o pacote em `/usr/share/stremio-service/` e o `ffmpeg`/`ffprobe` em `/usr/bin/`. Ajuste os caminhos se for diferente.
 
-**Limite as conexões por torrent a 8** (vale para qualquer PC, com ou sem este serviço):
+**Se a internet da casa cair durante um torrent**, baixe o limite de conexões por torrent (vale para qualquer PC, com ou sem este serviço). Comece por 24 e, se continuar caindo, tente 8:
 
 ```sh
-curl -X POST -H 'Content-Type: application/json' -d '{"btMaxConnections":8}' http://127.0.0.1:11470/settings
+curl -X POST -H 'Content-Type: application/json' -d '{"btMaxConnections":24}' http://127.0.0.1:11470/settings
 ```
 
-Com o padrão (55), o torrent tenta milhares de conexões curtas com pessoas que não respondem. Isso lota a tabela de conexões (NAT) do roteador ou da operadora, e a internet da casa toda fica lenta, mesmo com pouca banda em uso. Com 8 a internet fica normal, e o download costuma até ficar mais rápido.
+O torrent tenta muitas conexões curtas com pessoas que não respondem. Em algumas redes isso lota a tabela de conexões (NAT) do roteador ou da operadora, e a internet da casa toda trava, mesmo com pouca banda em uso. Se a sua não cai, deixe o padrão (55): com menos conexões, o filme pode demorar mais para achar pessoas e começar. O valor novo vale para os próximos torrents abertos.
 
 ## Instalação na TV
 
