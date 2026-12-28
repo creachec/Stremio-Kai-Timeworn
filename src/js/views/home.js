@@ -26,6 +26,8 @@ export function HomeView() {
   el.appendChild(scroller);
 
   let loadedBoard = false;
+  // Fileiras que falharam (internet instável, TV sem memória) somem; refaz a tela ao voltar.
+  const board = { failed: 0 };
 
   function renderContinue() {
     clear(cwRow);
@@ -86,6 +88,7 @@ export function HomeView() {
 
   function renderBoard() {
     loadedBoard = true;
+    board.failed = 0;
     pending = [];
     clear(rows);
     rows.appendChild(spinnerLine(t('Carregando catálogos...')));
@@ -95,11 +98,12 @@ export function HomeView() {
         clear(rows);
         const cats = addons.boardCatalogs();
         if (!cats.length) rows.appendChild(h('div.row-empty', { text: t('Nenhum catálogo. Entre na sua conta em Ajustes.') }));
-        pending = cats.map((c) => Object.assign(buildRow(c, rows), { state: 'idle' }));
+        pending = cats.map((c) => Object.assign(buildRow(c, rows, board), { state: 'idle' }));
         loadNearby();
       })
       .catch((e) => {
         clear(rows);
+        board.failed++;
         rows.appendChild(h('div.row-empty', { text: t('Erro ao carregar addons: {msg}', { msg: e.message }) }));
       });
   }
@@ -110,7 +114,7 @@ export function HomeView() {
     el: el,
     onShow: () => {
       renderContinue();
-      if (!loadedBoard) renderBoard();
+      if (!loadedBoard || board.failed) renderBoard();
       heroUi.resume();
       loadVisibleImages(el);
     },
@@ -143,7 +147,7 @@ function episodeLabel(videoId, metaId) {
 
 const ROW_LIMIT = 20;
 
-function buildRow(entry, parent) {
+function buildRow(entry, parent, board) {
   const row = h('div.row', { 'data-anchor': '30' });
   const title = h('div.row-title', null, [entry.catalog.name || entry.catalog.id, h('small', { text: typeLabel(entry.catalog.type) + ' · ' + (entry.addon.manifest.name || '') })]);
   const track = h('div.row-track.pending', { 'data-scroll-x': '', 'data-group': '' }, spinnerLine(t('Carregando...')));
@@ -170,6 +174,7 @@ function buildRow(entry, parent) {
         loadVisibleImages(row);
       })
       .catch(() => {
+        if (board) board.failed++;
         if (row.parentNode) parent.removeChild(row);
       });
   return { row: row, load: load };

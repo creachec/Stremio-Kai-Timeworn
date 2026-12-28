@@ -105,22 +105,53 @@ function torrentUrl(base, infoHash, fileIdx, sources) {
   return u;
 }
 
-function createTorrent(base, infoHash, fileIdx, sources, seriesInfo) {
+// Fonte sem trackers (alguns addons mandam só o hash): sem isto o servidor abre o torrent sem nenhum jeito
+// de achar pessoas e ele nunca baixa nada.
+const DEFAULT_TRACKERS = [
+  'tracker:udp://tracker.opentrackr.org:1337/announce',
+  'tracker:udp://open.stealth.si:80/announce',
+  'tracker:udp://tracker.torrent.eu.org:451/announce',
+  'tracker:udp://explodie.org:6969/announce',
+  'tracker:udp://tracker.qu.ax:6969/announce',
+];
+
+function createTorrent(base, infoHash, fileIdx, sources, seriesInfo, timeout) {
   const hasIdx = fileIdx !== null && fileIdx !== undefined && isFinite(fileIdx);
-  if ((!sources || !sources.length) && hasIdx) return Promise.resolve(torrentUrl(base, infoHash, fileIdx, []));
+  if (!sources || !sources.length) sources = ['dht:' + infoHash].concat(DEFAULT_TRACKERS);
   const body = { torrent: { infoHash: infoHash } };
   if (sources && sources.length) {
-    const all = ['dht:' + infoHash].concat(sources.map((s) => (/^(tracker|dht):/.test(s) ? s : 'tracker:' + s)));
-    body.peerSearch = { sources: all.filter((s, i) => all.indexOf(s) === i), min: 40, max: 200 };
+    // Torrent abre milhares de conexões curtas e isso lota a tabela de conexões (NAT) do modem/operadora:
+    // a internet da casa toda fica lenta. Por isso busca poucas pessoas e só usa a DHT (muitas consultas
+    // UDP) quando a fonte traz poucos trackers.
+    const norm = sources.map((s) => (/^(tracker|dht):/.test(s) ? s : 'tracker:' + s));
+    const trackers = norm.filter((s) => s.indexOf('tracker:') === 0);
+    const all = trackers.length >= 3 ? trackers : ['dht:' + infoHash].concat(norm);
+    body.peerSearch = { sources: all.filter((s, i) => all.indexOf(s) === i), min: 15, max: 50 };
   }
   if (!hasIdx) {
     body.guessFileIdx = {};
     if (seriesInfo && isFinite(seriesInfo.season)) body.guessFileIdx.season = seriesInfo.season;
     if (seriesInfo && isFinite(seriesInfo.episode)) body.guessFileIdx.episode = seriesInfo.episode;
   } else body.guessFileIdx = false;
-  return postJSON(base + encodeURIComponent(infoHash) + '/create', body, { timeout: 30000 }).then((r) =>
-    torrentUrl(base, infoHash, hasIdx ? fileIdx : r && r.guessedFileIdx, body.peerSearch ? body.peerSearch.sources : [])
+  return postJSON(base + encodeURIComponent(infoHash) + '/create', body, { timeout: timeout || 30000 }).then(
+    (r) => torrentUrl(base, infoHash, hasIdx ? fileIdx : r && r.guessedFileIdx, body.peerSearch ? body.peerSearch.sources : []),
+    (e) => {
+      // Sem resposta (fonte morta esperando os dados do torrent): o servidor continuaria com o torrent aberto
+      // procurando gente para sempre. Encerra.
+      getJSON(base + encodeURIComponent(infoHash) + '/remove', { timeout: 4000, quiet: true }).catch(() => {});
+      throw e;
+    }
   );
+}
+
+// Chave estável de uma fonte torrent (hash + arquivo) para guardar a velocidade medida. '' se não é torrent.
+export function streamKey(stream) {
+  let hash = typeof stream.infoHash === 'string' ? stream.infoHash.toLowerCase() : '';
+  if (!hash && typeof stream.url === 'string' && stream.url.indexOf('magnet:') === 0) {
+    const mg = parseMagnet(stream.url);
+    hash = mg ? mg.infoHash : '';
+  }
+  return hash ? hash + ':' + (stream.fileIdx != null ? stream.fileIdx : '') : '';
 }
 
 function proxyUrl(base, streamUrl, reqHeaders, resHeaders) {
@@ -164,14 +195,16 @@ export function isPlayableType(stream) {
 }
 
 // Converte um stream de addon numa URL que o <video> da TV consegue abrir.
-export function toPlayable(stream, seriesInfo) {
+// opts.createTimeout: quanto esperar o servidor abrir o torrent (a medição de velocidade usa menos).
+export function toPlayable(stream, seriesInfo, opts) {
   const base = baseUrl();
+  const createTimeout = opts && opts.createTimeout;
   if (typeof stream.url === 'string') {
     if (stream.url.indexOf('magnet:') === 0) {
       if (!base) return Promise.reject(new Error(t('Este link é torrent: configure o servidor do PC')));
       const mg = parseMagnet(stream.url);
       if (!mg) return Promise.reject(new Error(t('Magnet inválido')));
-      return createTorrent(base, mg.infoHash, null, mg.sources, seriesInfo).then((u) => ({ url: u, viaServer: true }));
+      return createTorrent(base, mg.infoHash, null, mg.sources, seriesInfo, createTimeout).then((u) => ({ url: u, viaServer: true }));
     }
     const ph = stream.behaviorHints && stream.behaviorHints.proxyHeaders;
     if (ph && base) {
@@ -181,7 +214,7 @@ export function toPlayable(stream, seriesInfo) {
   }
   if (typeof stream.infoHash === 'string') {
     if (!base) return Promise.reject(new Error(t('Este link é torrent: configure o servidor do PC')));
-    return createTorrent(base, stream.infoHash.toLowerCase(), stream.fileIdx, stream.sources || [], seriesInfo).then((u) => ({
+    return createTorrent(base, stream.infoHash.toLowerCase(), stream.fileIdx, stream.sources || [], seriesInfo, createTimeout).then((u) => ({
       url: u,
       viaServer: true,
     }));
@@ -210,6 +243,39 @@ export function streamProgress(mediaUrl) {
   return getJSON(base + m[1] + '/' + m[2] + '/stats.json', { timeout: 5000, quiet: true })
     .then((r) => (r && typeof r.streamProgress === 'number' ? r.streamProgress : null))
     .catch(() => null);
+}
+
+// Saúde do torrent no PC: quantas pessoas conectadas e quanto já baixou. Links diretos: null.
+// speed em bytes/s; fileLength = tamanho do arquivo que está tocando (para comparar com o bitrate).
+export function torrentHealth(mediaUrl) {
+  const m = String(mediaUrl || '').match(/\/([a-f0-9]{40})\/(\d+)?/i);
+  const base = baseUrl();
+  if (!m || !base) return Promise.resolve(null);
+  return getJSON(base + m[1] + '/stats.json', { timeout: 5000, quiet: true })
+    .then((r) => {
+      if (!r) return null;
+      const f = m[2] != null && Array.isArray(r.files) ? r.files[+m[2]] : null;
+      return {
+        peers: r.peers || 0,
+        downloaded: r.downloaded || 0,
+        speed: r.downloadSpeed || 0,
+        fileLength: (f && f.length) || 0,
+      };
+    })
+    .catch(() => null);
+}
+
+// Encerra o torrent no PC na hora (senão ele fica 1–2 min procurando gente e ocupando o NAT da casa).
+export function removeTorrent(mediaUrl) {
+  const m = String(mediaUrl || '').match(/\/([a-f0-9]{40})\//i);
+  const base = baseUrl();
+  if (!m || !base) return Promise.resolve();
+  return getJSON(base + m[1] + '/remove', { timeout: 4000, quiet: true }).catch(() => {});
+}
+
+export function torrentHash(mediaUrl) {
+  const m = String(mediaUrl || '').match(/\/([a-f0-9]{40})\//i);
+  return m ? m[1].toLowerCase() : '';
 }
 
 // Converte legendas externas para VTT pelo servidor (contorna CORS/codificação).

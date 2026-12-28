@@ -20,6 +20,9 @@ import { t } from '../lib/i18n.js';
 const HIDE_MS = 5000;
 const SAVE_MS = 15000;
 const HLS_IDLE_MS = 100000;
+// Torrent sem ninguém conectado e sem nenhum byte depois desse tempo: fonte morta.
+// (Uma fonte boa acha pessoas em poucos segundos; antes a TV esperava o player desistir e oferecia conversão inútil.)
+const DEAD_SOURCE_MS = 20000;
 const LANG_NAMES = {
   por: 'Português', pob: 'Português (BR)', pt: 'Português', 'pt-br': 'Português (BR)', eng: 'Inglês', en: 'Inglês',
   spa: 'Espanhol', es: 'Espanhol', jpn: 'Japonês', ja: 'Japonês', fre: 'Francês', fra: 'Francês', fr: 'Francês',
@@ -96,6 +99,7 @@ function PlayerView(opts) {
   let triedTranscode = false;
   let hlsRetries = 0;
   let pausedAt = 0;
+  let healthTimer = null;
 
   const seriesInfo = () => (opts.isSeries ? { season: video.season, episode: video.episode } : null);
 
@@ -114,6 +118,8 @@ function PlayerView(opts) {
 
   // ---------- Carregamento ----------
   function start() {
+    clearInterval(healthTimer);
+    const previousUrl = viaServer ? mediaUrl : '';
     setTitle();
     showSpinner(true);
     message('');
@@ -130,6 +136,8 @@ function PlayerView(opts) {
       .toPlayable(stream, seriesInfo())
       .then((res) => {
         if (!alive) return;
+        // Trocou de fonte: encerra o torrent anterior no PC (se for outro).
+        if (previousUrl && server.torrentHash(previousUrl) !== server.torrentHash(res.url)) server.removeTorrent(previousUrl);
         mediaUrl = res.url;
         viaServer = res.viaServer;
         log.info('Tocando', mediaUrl);
@@ -138,6 +146,7 @@ function PlayerView(opts) {
         hasPlayed = false;
         videoEl.autoplay = true;
         videoEl.src = mediaUrl;
+        watchTorrentHealth(DEAD_SOURCE_MS);
         freeBackgroundMemory();
         loadSubtitles();
         scheduleRememberedSub();
@@ -349,10 +358,97 @@ function PlayerView(opts) {
       reopenAt(videoEl.currentTime || lastT);
       return;
     }
-    if (!triedTranscode && server.isAvailable()) {
-      fail(t('A TV não conseguiu tocar este arquivo diretamente.'), true);
-    } else fail(t('A TV não conseguiu tocar este arquivo (formato ou codec não suportado).'));
+    const codecFail = () => {
+      if (!triedTranscode && server.isAvailable()) {
+        fail(t('A TV não conseguiu tocar este arquivo diretamente.'), true);
+      } else fail(t('A TV não conseguiu tocar este arquivo (formato ou codec não suportado).'));
+    };
+    // Torrent que nunca baixou nada: o problema é a fonte, não o formato. Não oferece conversão.
+    if (viaServer && !hasPlayed) {
+      const forUrl = mediaUrl;
+      server.torrentHealth(forUrl).then((hs) => {
+        if (!alive || forUrl !== mediaUrl) return;
+        if (hs && hs.downloaded === 0) deadSource(hs.peers);
+        else codecFail();
+      });
+      return;
+    }
+    codecFail();
   });
+
+  // Vigia o torrent até o vídeo começar: sem pessoas e sem dados depois de `limitMs`, avisa logo.
+  function watchTorrentHealth(limitMs) {
+    clearInterval(healthTimer);
+    if (!viaServer || !/\/[a-f0-9]{40}\//i.test(mediaUrl)) return;
+    const forUrl = mediaUrl;
+    const since = Date.now();
+    healthTimer = setInterval(() => {
+      if (!alive || forUrl !== mediaUrl || hasPlayed) {
+        clearInterval(healthTimer);
+        return;
+      }
+      server.torrentHealth(forUrl).then((hs) => {
+        if (!hs || !alive || forUrl !== mediaUrl || hasPlayed) return;
+        if (hs.downloaded > 0) {
+          clearInterval(healthTimer); // já está chegando dado: o resto é com o player
+          return;
+        }
+        const waited = Date.now() - since;
+        // Ninguém conectado no limite, ou gente conectada sem mandar nada por 3x o limite.
+        if ((hs.peers === 0 && waited > limitMs) || waited > limitMs * 3) {
+          clearInterval(healthTimer);
+          deadSource(hs.peers);
+        }
+      });
+    }, 3000);
+  }
+
+  function stopVideo() {
+    try {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function deadSource(peers) {
+    clearInterval(healthTimer);
+    log.info('Fonte sem dados', 'peers=' + peers, mediaUrl);
+    // Solta o player da TV na hora: ficar tentando abrir o stream pesa na memória da TV.
+    stopVideo();
+    server.removeTorrent(mediaUrl);
+    showSpinner(false);
+    const text = peers
+      ? t('Esta fonte tem pessoas conectadas, mas nenhuma está enviando o vídeo.')
+      : t('Ninguém está compartilhando esta fonte agora.');
+    const box = h('div', null, [text, h('small', { text: t('Escolha outra fonte, de preferência com mais seeds.') })]);
+    clear(msgEl);
+    msgEl.appendChild(box);
+    menu(
+      t('Fonte indisponível'),
+      [
+        { label: t('Escolher outra fonte'), value: 'src', checked: true },
+        { label: t('Esperar mais'), sub: t('Tenta de novo por até 1 minuto'), value: 'wait' },
+        { label: t('Voltar'), value: 'back' },
+      ],
+      {
+        center: true,
+        onPick: (v) => {
+          if (v === 'src') sourcesMenu();
+          else if (v === 'wait') {
+            message('');
+            showSpinner(true);
+            hasPlayed = false;
+            videoEl.autoplay = true;
+            videoEl.src = mediaUrl;
+            watchTorrentHealth(60000);
+          } else router.pop();
+        },
+      }
+    );
+  }
 
   // ---------- Pular abertura / recapitulação / encerramento ----------
   let segments = [];
@@ -509,6 +605,7 @@ function PlayerView(opts) {
   let recoveries = 0;
   let lastRecoveryAt = 0;
   function watchdog() {
+    if (checkingSpeed) return;
     if (!alive || gaveUp || !hasPlayed || !mediaUrl || videoEl.paused || seekTarget !== null || videoEl.ended) {
       stuckSince = 0;
       return;
@@ -527,17 +624,78 @@ function PlayerView(opts) {
     const stuckFor = Date.now() - stuckSince;
     if (stuckFor > 15000) {
       stuckSince = 0;
-      if (recoveries >= 3) {
-        diag('travado-desisti');
-        gaveUp = true; // para de vigiar até o usuário escolher (antes reabria o aviso sem parar)
-        stuckMenu(pos);
+      // Torrent: se o download é mais lento que o vídeo, reconectar não adianta. Avisa logo.
+      if (viaServer && /\/[a-f0-9]{40}\//i.test(mediaUrl)) {
+        checkingSpeed = true;
+        const forUrl = mediaUrl;
+        server.torrentHealth(forUrl).then((hs) => {
+          checkingSpeed = false;
+          if (!alive || forUrl !== mediaUrl || gaveUp) return;
+          const dur = videoEl.duration;
+          const need = hs && hs.fileLength && isFinite(dur) && dur > 0 ? hs.fileLength / dur : 0;
+          if (need && hs.speed < need * 0.8) {
+            diag('lento ' + Math.round(hs.speed / 1024) + 'KB/s precisa ' + Math.round(need / 1024) + 'KB/s');
+            gaveUp = true;
+            slowSource(pos, hs.speed, need);
+          } else recover(pos);
+        });
         return;
       }
-      recoveries++;
-      lastRecoveryAt = Date.now();
-      diag('travado-recuperando#' + recoveries);
-      reopenAt(pos);
+      recover(pos);
     }
+  }
+
+  let checkingSpeed = false;
+  function mbps(bytesPerSec) {
+    return (Math.max(0, bytesPerSec) * 8 / 1e6).toFixed(1) + ' Mbps';
+  }
+
+  function slowSource(pos, speed, need) {
+    showSpinner(false);
+    try {
+      videoEl.pause();
+    } catch (e) {
+      /* ignore */
+    }
+    const box = h('div', null, [
+      t('Esta fonte está baixando a {have}, mas o vídeo precisa de {need}.', { have: mbps(speed), need: mbps(need) }),
+      h('small', { text: t('Escolha uma versão menor (ex.: 1080p em vez de 4K) ou com mais seeds.') }),
+    ]);
+    clear(msgEl);
+    msgEl.appendChild(box);
+    menu(
+      t('Fonte lenta demais'),
+      [
+        { label: t('Escolher outra fonte'), value: 'src', checked: true },
+        { label: t('Tentar de novo'), sub: t('Reabre o vídeo em {time}', { time: fmtTime(pos) }), value: 'retry' },
+        { label: t('Voltar'), value: 'back' },
+      ],
+      {
+        center: true,
+        onPick: (v) => {
+          message('');
+          if (v === 'retry') {
+            gaveUp = false;
+            recoveries = 0;
+            reopenAt(pos);
+          } else if (v === 'src') sourcesMenu();
+          else router.pop();
+        },
+      }
+    );
+  }
+
+  function recover(pos) {
+    if (recoveries >= 3) {
+      diag('travado-desisti');
+      gaveUp = true; // para de vigiar até o usuário escolher (antes reabria o aviso sem parar)
+      stuckMenu(pos);
+      return;
+    }
+    recoveries++;
+    lastRecoveryAt = Date.now();
+    diag('travado-recuperando#' + recoveries);
+    reopenAt(pos);
   }
 
   function isTranscoding() {
@@ -1113,6 +1271,7 @@ function PlayerView(opts) {
       clearInterval(saveTimer);
       clearInterval(watchTimer);
       clearInterval(statusTimer);
+      clearInterval(healthTimer);
       clearTimeout(hideTimer);
       clearTimeout(seekCommitTimer);
       disableEmbeddedSubs();
@@ -1123,6 +1282,8 @@ function PlayerView(opts) {
       } catch (e) {
         /* ignore */
       }
+      // Saiu do player: o torrent não precisa ficar procurando gente no PC.
+      if (viaServer) server.removeTorrent(mediaUrl);
     },
   };
 }
