@@ -137,6 +137,11 @@ body.oled .details-shade { background: linear-gradient(to right, #000 25%, rgba(
 .panel-head { padding: 0 48px 18px; display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; }
 .panel-head h2 { font-size: 30px; font-weight: 700; -webkit-flex: 1; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 16px; }
 .panel-head .btn { margin-right: 0; }
+/* Fontes: título numa linha, botões embaixo (juntos não cabem nos 820 px) */
+.panel-head.stacked { -webkit-flex-wrap: wrap; flex-wrap: wrap; }
+.panel-head.stacked h2 { -webkit-flex: 0 0 100%; flex: 0 0 100%; height: 42px; line-height: 42px; margin-bottom: 12px; padding-right: 0; }
+.panel-head.stacked .btn { display: block; line-height: 46px; padding: 0 19px; margin-right: 10px; -webkit-flex: 0 0 auto; flex: 0 0 auto; }
+.panel-head.stacked .btn:last-child { margin-right: 0; -webkit-flex: 0 1 auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .load-bar { margin: 0 48px 14px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.12); overflow: hidden; }
 .load-bar i { display: block; height: 4px; background: #9d85ff; -webkit-transition: width 0.3s; transition: width 0.3s; }
 .panel-sub { padding: 0 48px 16px; color: rgba(255,255,255,0.55); font-size: 20px; }
