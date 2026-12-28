@@ -76,6 +76,7 @@ body.oled .hero-shade-bottom { background: linear-gradient(to top, #000 0%, rgba
 .btn { display: -webkit-inline-flex; display: inline-flex; -webkit-align-items: center; align-items: center; height: 64px; padding: 0 34px; margin-right: 18px; border-radius: 32px; font-size: 24px; font-weight: 700; background: rgba(255,255,255,0.12); color: #fff; border: 3px solid transparent; white-space: nowrap; }
 .btn.primary { background: #fff; color: #120f1c; }
 .btn .ico { font-size: 26px; margin-right: 12px; }
+.btn .ico svg { display: inline-block; vertical-align: -4px; }
 .btn.focused { background: #7b5bf5; color: #fff; border-color: #c9bbff; -webkit-transform: scale(1.06); transform: scale(1.06); }
 .btn.small { height: 52px; padding: 0 24px; font-size: 21px; }
 
@@ -137,6 +138,11 @@ body.oled .details-shade { background: linear-gradient(to right, #000 25%, rgba(
 .panel-head { padding: 0 48px 18px; display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; }
 .panel-head h2 { font-size: 30px; font-weight: 700; -webkit-flex: 1; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 16px; }
 .panel-head .btn { margin-right: 0; }
+/* Fontes: título numa linha, botões embaixo (juntos não cabem nos 820 px) */
+.panel-head.stacked { -webkit-flex-wrap: wrap; flex-wrap: wrap; }
+.panel-head.stacked h2 { -webkit-flex: 0 0 100%; flex: 0 0 100%; height: 42px; line-height: 42px; margin-bottom: 12px; padding-right: 0; }
+.panel-head.stacked .btn { display: block; line-height: 46px; padding: 0 19px; margin-right: 10px; -webkit-flex: 0 0 auto; flex: 0 0 auto; }
+.panel-head.stacked .btn:last-child { margin-right: 0; -webkit-flex: 0 1 auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .load-bar { margin: 0 48px 14px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.12); overflow: hidden; }
 .load-bar i { display: block; height: 4px; background: #9d85ff; -webkit-transition: width 0.3s; transition: width 0.3s; }
 .panel-sub { padding: 0 48px 16px; color: rgba(255,255,255,0.55); font-size: 20px; }
@@ -176,6 +182,12 @@ body.oled .details-shade { background: linear-gradient(to right, #000 25%, rgba(
 .player.controls-on .subs { -webkit-transform: translateY(-190px); transform: translateY(-190px); }
 .p-overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; opacity: 0; -webkit-transition: opacity 0.25s; transition: opacity 0.25s; }
 .player.controls-on .p-overlay { opacity: 1; }
+.player.starting .subs { visibility: hidden; }
+.p-load { display: none; position: absolute; left: 50%; top: 50%; width: 860px; margin: 44px 0 0 -430px; padding: 16px 0 18px; border-radius: 16px; background: rgba(0,0,0,0.5); text-align: center; text-shadow: 0 2px 6px #000; }
+.p-load .l-text { font-size: 28px; font-weight: 600; }
+.p-load .l-bar { width: 520px; height: 8px; margin: 18px auto 0; border-radius: 4px; background: rgba(255,255,255,0.18); overflow: hidden; }
+.p-load .l-bar i { display: block; height: 8px; width: 0; border-radius: 4px; background: #9d85ff; }
+.p-load .l-info { margin-top: 14px; font-size: 22px; color: rgba(255,255,255,0.75); }
 .p-top { position: absolute; left: 0; top: 0; right: 0; height: 220px; padding: 56px 96px 0; background: linear-gradient(to bottom, rgba(0,0,0,0.85), rgba(0,0,0,0)); display: -webkit-flex; display: flex; }
 .p-title { -webkit-flex: 1; flex: 1; font-size: 36px; font-weight: 700; }
 .p-title small { display: block; font-size: 24px; font-weight: 600; color: rgba(255,255,255,0.7); margin-top: 6px; }

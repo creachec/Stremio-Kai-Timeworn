@@ -61,6 +61,33 @@ Kai's AI plugins (SVP, VapourSynth, Anime4K) are left out because the TV can't h
 
 **Why can't the TV handle torrents by itself?** It has ~200 MB of free storage and ~180 MB of spare memory. A torrent needs room to store pieces of the video, and Stremio's engine needs a modern Node.js that webOS 3.x doesn't have. Trivial on a PC, impossible on the TV.
 
+### Always-on server on a Linux PC (optional)
+
+[`tools/pc-server/`](tools/pc-server/) has a setup that runs the Stremio server windowless and always on, on a Linux PC with the `stremio-service` package installed:
+
+- `stremio-server.service`: a systemd user service that runs the package's server without opening the app.
+- `patch-server.sh`: before each start, it writes a copy of the package's `server.js` with two fixes for the TV. The copy is rebuilt on every start, so the fixes keep working after package updates.
+  - A paused HLS conversion survives for 1 h. The default drops it after 120 s, so resuming after a long pause failed.
+  - Subtitles are left out of `master.m3u8`. The webOS player freezes when seeking with many subtitle tracks, and the app already fetches subtitles itself.
+
+```sh
+mkdir -p ~/.stremio-server ~/.config/systemd/user
+cp tools/pc-server/patch-server.sh ~/.stremio-server/ && chmod +x ~/.stremio-server/patch-server.sh
+cp tools/pc-server/stremio-server.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now stremio-server
+loginctl enable-linger "$USER"   # keeps running with nobody logged in
+```
+
+The service expects the package in `/usr/share/stremio-service/` and `ffmpeg`/`ffprobe` in `/usr/bin/`. Adjust the paths if yours differ.
+
+**If your home internet drops during a torrent**, lower the connection limit per torrent (this applies to any PC, with or without this service). Start with 24 and, if it still drops, try 8:
+
+```sh
+curl -X POST -H 'Content-Type: application/json' -d '{"btMaxConnections":24}' http://127.0.0.1:11470/settings
+```
+
+A torrent tries many short connections to peers that never answer. On some networks this fills the connection table (NAT) of the router or the ISP, and the whole home loses internet, even with little bandwidth in use. If yours does not drop, keep the default (55): with fewer connections, a film may take longer to find peers and start. The new value applies to torrents opened from then on.
+
 ## Installing on the TV
 
 You'll need a PC on the same network as the TV and the `.ipk` file from the [latest release](https://github.com/creachec/Stremio-Kai-Timeworn/releases/latest).

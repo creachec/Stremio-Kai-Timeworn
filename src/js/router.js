@@ -89,6 +89,10 @@ export function goTab(id) {
   if (!view.el.parentNode) app().appendChild(view.el);
   stack.push(view);
   show(view);
+  // O foco fica na aba escolhida (a tela nova focava o primeiro botão da barra, "Início").
+  const tab = view.el.querySelector('.topbar .tab.active');
+  const focused = nav.current();
+  if (tab && focused && focused.classList.contains('tab')) nav.focus(tab, { noScroll: true });
 }
 
 const registry = {};

@@ -29,6 +29,13 @@ export function request(method, url, body, opts) {
       err.status = 0;
       reject(err);
     };
+    // Conexão HTTP/2 reaproveitada (visto com o Torrentio no Chromium 53): o navegador cancela o pedido na hora,
+    // sem "error" nem "timeout". Repetir abre uma conexão nova e funciona.
+    xhr.onabort = () => {
+      const left = o.retries === undefined ? 5 : o.retries;
+      if (method === 'GET' && left > 0) return resolve(request(method, url, body, Object.assign({}, o, { retries: left - 1, quiet: true })));
+      xhr.onerror();
+    };
     xhr.ontimeout = () => {
       const err = new Error(t('Tempo esgotado em {url}', { url: url }));
       err.status = 0;

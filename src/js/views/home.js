@@ -26,12 +26,18 @@ export function HomeView() {
   el.appendChild(scroller);
 
   let loadedBoard = false;
+  // Fileiras que falharam (internet instável, TV sem memória) somem; refaz a tela ao voltar.
+  const board = { failed: 0 };
 
   function renderContinue() {
+    // A fileira é refeita: guarda o cartão em foco para o controle não ficar sem nada selecionado ao voltar.
+    const focused = nav.current();
+    const focusId = focused && cwRow.contains(focused) ? focused.__cwId : null;
     clear(cwRow);
     const items = stremio.continueWatching().slice(0, 20);
     if (!items.length) {
       cwRow.style.display = 'none';
+      if (focusId) nav.focusFirst(el);
       return;
     }
     cwRow.style.display = '';
@@ -41,20 +47,24 @@ export function HomeView() {
       const s = it.state;
       const ep = episodeLabel(s.video_id, it._id);
       const bg = /^tt\d+/.test(it._id) ? hero.background(it._id) : it.poster;
-      track.appendChild(
-        card(
-          { name: it.name, poster: it.poster },
-          {
-            wide: true,
-            image: bg,
-            title: it.name + (ep ? ' · ' + ep : ''),
-            progress: s.duration ? s.timeOffset / s.duration : 0,
-            onSelect: () => openDetails(it.type, it._id, { videoId: s.video_id, autoStreams: true }),
-          }
-        )
+      const c = card(
+        { name: it.name, poster: it.poster },
+        {
+          wide: true,
+          image: bg,
+          title: it.name + (ep ? ' · ' + ep : ''),
+          progress: s.duration ? s.timeOffset / s.duration : 0,
+          onSelect: () => openDetails(it.type, it._id, { videoId: s.video_id, autoStreams: true }),
+        }
       );
+      c.__cwId = it._id;
+      track.appendChild(c);
     });
     cwRow.appendChild(track);
+    if (focusId) {
+      const cards = Array.prototype.slice.call(track.children);
+      nav.focus(cards.filter((c) => c.__cwId === focusId)[0] || cards[0]);
+    }
     loadVisibleImages(cwRow);
   }
 
@@ -86,6 +96,7 @@ export function HomeView() {
 
   function renderBoard() {
     loadedBoard = true;
+    board.failed = 0;
     pending = [];
     clear(rows);
     rows.appendChild(spinnerLine(t('Carregando catálogos...')));
@@ -95,11 +106,12 @@ export function HomeView() {
         clear(rows);
         const cats = addons.boardCatalogs();
         if (!cats.length) rows.appendChild(h('div.row-empty', { text: t('Nenhum catálogo. Entre na sua conta em Ajustes.') }));
-        pending = cats.map((c) => Object.assign(buildRow(c, rows), { state: 'idle' }));
+        pending = cats.map((c) => Object.assign(buildRow(c, rows, board), { state: 'idle' }));
         loadNearby();
       })
       .catch((e) => {
         clear(rows);
+        board.failed++;
         rows.appendChild(h('div.row-empty', { text: t('Erro ao carregar addons: {msg}', { msg: e.message }) }));
       });
   }
@@ -110,7 +122,7 @@ export function HomeView() {
     el: el,
     onShow: () => {
       renderContinue();
-      if (!loadedBoard) renderBoard();
+      if (!loadedBoard || board.failed) renderBoard();
       heroUi.resume();
       loadVisibleImages(el);
     },
@@ -143,7 +155,7 @@ function episodeLabel(videoId, metaId) {
 
 const ROW_LIMIT = 20;
 
-function buildRow(entry, parent) {
+function buildRow(entry, parent, board) {
   const row = h('div.row', { 'data-anchor': '30' });
   const title = h('div.row-title', null, [entry.catalog.name || entry.catalog.id, h('small', { text: typeLabel(entry.catalog.type) + ' · ' + (entry.addon.manifest.name || '') })]);
   const track = h('div.row-track.pending', { 'data-scroll-x': '', 'data-group': '' }, spinnerLine(t('Carregando...')));
@@ -170,6 +182,7 @@ function buildRow(entry, parent) {
         loadVisibleImages(row);
       })
       .catch(() => {
+        if (board) board.failed++;
         if (row.parentNode) parent.removeChild(row);
       });
   return { row: row, load: load };

@@ -4,8 +4,10 @@ import * as nav from '../lib/nav.js';
 import { KEY } from '../lib/nav.js';
 import { luna, hasLuna, closeHeavyBackgroundApps } from '../lib/luna.js';
 import * as subs from '../lib/subs.js';
+import * as choice from '../lib/subchoice.js';
 import * as substyle from '../lib/substyle.js';
 import * as store from '../lib/store.js';
+import { fixSymbols } from '../lib/glyphs.js';
 import { log } from '../lib/log.js';
 import { getText } from '../lib/http.js';
 import * as server from '../api/server.js';
@@ -20,6 +22,16 @@ import { t } from '../lib/i18n.js';
 const HIDE_MS = 5000;
 const SAVE_MS = 15000;
 const HLS_IDLE_MS = 100000;
+// Torrent sem ninguém conectado e sem nenhum byte depois desse tempo: fonte morta.
+// (Uma fonte boa acha pessoas em poucos segundos; antes a TV esperava o player desistir e oferecia conversão inútil.)
+const DEAD_SOURCE_MS = 20000;
+// Legenda automática: quanto esperar os addons lentos quando nenhuma que chegou combina com o vídeo.
+const SUBS_WAIT_MS = 4000;
+// Trocar sozinho por uma melhor só no comecinho do vídeo; depois, só avisa.
+const SUBS_SWAP_MS = 60000;
+const SUBS_LIST_MAX = 200; // linhas em "todas as legendas"
+const SUBS_MAX_TOTAL = 9; // com os outros idiomas
+const SUBS_MAX_FILES = 3; // arquivos baixados na escolha automática, por idioma
 const LANG_NAMES = {
   por: 'Português', pob: 'Português (BR)', pt: 'Português', 'pt-br': 'Português (BR)', eng: 'Inglês', en: 'Inglês',
   spa: 'Espanhol', es: 'Espanhol', jpn: 'Japonês', ja: 'Japonês', fre: 'Francês', fra: 'Francês', fr: 'Francês',
@@ -54,14 +66,21 @@ function PlayerView(opts) {
   const bar = h('div.p-bar', { focusable: true, onSelect: () => togglePlay() }, [bufEl, posEl, knobEl, seekLabel]);
   const curTimeEl = h('span');
   const durEl = h('span');
+  // Em SVG: a fonte da TV não tem o símbolo ⏭ (virava um retângulo).
+  const ICON_NEXT = '<span class="ico"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M4 5l10 7-10 7V5zm11 0h3v14h-3V5z"/></svg></span>';
   const playBtn = h('div.btn', { focusable: true, onSelect: () => togglePlay() });
   const audioBtn = h('div.btn', { focusable: true, html: '<span class="ico">♫</span>' + t('Áudio'), onSelect: () => audioMenu() });
   const subsBtn = h('div.btn', { focusable: true, html: '<span class="ico">≡</span>' + t('Legendas'), onSelect: () => subsMenu() });
   const srcBtn = h('div.btn', { focusable: true, html: '<span class="ico">⇄</span>' + t('Fontes'), onSelect: () => sourcesMenu() });
-  const nextBtn = h('div.btn', { focusable: true, html: '<span class="ico">⏭</span>' + t('Próximo'), onSelect: () => playNext() });
+  const nextBtn = h('div.btn', { focusable: true, html: ICON_NEXT + t('Próximo'), onSelect: () => playNext() });
   const buttons = h('div.p-buttons', { 'data-group': '' }, [playBtn, audioBtn, subsBtn, srcBtn, nextBtn]);
   const spinner = h('div.p-center', null, h('div.spinner'));
   const msgEl = h('div.p-msg');
+  const loadText = h('div.l-text');
+  const loadFill = h('i');
+  const loadBar = h('div.l-bar', null, loadFill);
+  const loadInfo = h('div.l-info');
+  const loadEl = h('div.p-load', null, [loadText, loadBar, loadInfo]);
   const skipFill = h('i');
   const skipBtn = h('div.btn', { focusable: true, onSelect: () => doSkip() });
   const skipBox = h('div.p-skip', null, [skipBtn, h('div.bar', null, skipFill)]);
@@ -69,7 +88,7 @@ function PlayerView(opts) {
     h('div.p-top', null, [titleEl, clockEl]),
     h('div.p-bottom', null, [bar, h('div.p-times', null, [curTimeEl, h('div.spacer'), durEl]), buttons]),
   ]);
-  const el = h('div.view.player', null, [videoEl, subsEl, overlay, skipBox, spinner, msgEl]);
+  const el = h('div.view.player', null, [videoEl, subsEl, overlay, skipBox, spinner, loadEl, msgEl]);
 
   const renderer = subs.Renderer(subsEl);
   substyle.apply(subsEl, settings);
@@ -93,11 +112,20 @@ function PlayerView(opts) {
   let addonSubs = null;
   let currentSub = { kind: 'off' };
   let currentAudio = null;
+  let audioLost = false; // o vídeo reabriu e voltou ao áudio padrão: aplicar de novo o escolhido
   let triedTranscode = false;
   let hlsRetries = 0;
   let pausedAt = 0;
+  let healthTimer = null;
+  let loadTimer = null;
+  let loadSince = 0;
+  let opening = false; // esperando o PC dizer o endereço do vídeo
+  let indexFor = '';
+  let indexBytes = 0;
 
   const seriesInfo = () => (opts.isSeries ? { season: video.season, episode: video.episode } : null);
+  // O que se sabe do vídeo, para escolher a legenda.
+  const releaseInfo = () => (opts.isSeries ? seriesInfo() : { title: meta.name, year: parseInt(meta.releaseInfo || meta.year, 10) || 0 });
 
   function setTitle() {
     clear(titleEl);
@@ -114,30 +142,48 @@ function PlayerView(opts) {
 
   // ---------- Carregamento ----------
   function start() {
+    clearInterval(healthTimer);
+    const previousUrl = viaServer ? mediaUrl : '';
     setTitle();
+    hasPlayed = false;
+    opening = true;
+    showSpinner(false); // recomeça a contagem do carregamento
     showSpinner(true);
     message('');
     embedded = null;
     tracksPromise = null;
     addonSubs = null;
+    release = choice.videoRelease(stream, releaseInfo());
+    subFacts = {};
+    autoSub = null;
+    lengthOf = '';
+    directUrl = '';
+    playedAt = 0;
     renderer.clear();
     currentSub = { kind: 'off' };
     segments = [];
     segmentsLoaded = false;
     nativeOffDone = false;
+    currentAudio = null; // outro arquivo: a ordem das faixas pode mudar
+    audioLost = false;
     hideSkip();
     server
       .toPlayable(stream, seriesInfo())
       .then((res) => {
         if (!alive) return;
+        // Trocou de fonte: encerra o torrent anterior no PC (se for outro).
+        if (previousUrl && server.torrentHash(previousUrl) !== server.torrentHash(res.url)) server.removeTorrent(previousUrl);
         mediaUrl = res.url;
         viaServer = res.viaServer;
+        opening = false;
         log.info('Tocando', mediaUrl);
         // Só src + autoplay, como o player oficial do Stremio no webOS: load()/play() extras
         // faziam a TV abrir o stream duas vezes.
         hasPlayed = false;
         videoEl.autoplay = true;
+        directUrl = mediaUrl;
         videoEl.src = mediaUrl;
+        watchTorrentHealth(DEAD_SOURCE_MS);
         freeBackgroundMemory();
         loadSubtitles();
         scheduleRememberedSub();
@@ -168,17 +214,36 @@ function PlayerView(opts) {
     return tracksPromise;
   }
 
+  let subsDone = false;
+  let subsWaited = false; // já esperou o bastante pelos addons lentos
+  let subsTimer = null;
   function loadSubtitles() {
     const forVideo = video;
     addonSubs = null;
+    subsDone = false;
+    subsWaited = false;
+    clearTimeout(subsTimer);
+    subsTimer = null;
     addons
       .fetchSubtitles(meta.type, video.id, {}, (list) => {
         if (!alive || forVideo !== video) return;
         addonSubs = (addonSubs || []).concat(list);
+        if (list.length && !subsTimer) {
+          subsTimer = setTimeout(() => {
+            if (!alive || forVideo !== video) return;
+            subsWaited = true;
+            autoPick();
+          }, SUBS_WAIT_MS);
+        }
         autoPick();
       })
       .catch(() => {
         if (!addonSubs) addonSubs = [];
+      })
+      .then(() => {
+        if (!alive || forVideo !== video) return;
+        subsDone = true;
+        autoPick();
       });
   }
 
@@ -250,10 +315,12 @@ function PlayerView(opts) {
       if (pick.kind === 'off' || (pick.kind === 'embedded' && server.isAvailable())) {
         autoDone.sub = true;
       } else if (pick.kind === 'addon' && addonSubs) {
-        const s = addonSubs.find((x) => String(x.lang).toLowerCase() === String(pick.lang).toLowerCase());
-        if (s) {
+        // A mesma legenda, se ainda existe; senão a melhor do mesmo idioma.
+        const r = choice.recall(rankedSubs(), pick, video.id, { done: subsDone, video: release });
+        if (r) {
           autoDone.sub = true;
-          selectAddonSub(s, true);
+          if (r.exact) selectAddonSub(r.item.sub, true);
+          else startAutoSub(r.item, true);
         }
       }
     }
@@ -265,15 +332,167 @@ function PlayerView(opts) {
         if (idx > 0) selectEmbeddedAudio(idx);
       }
     }
-    if (autoDone.sub || !settings.subtitlesAuto || !prefSubs.length || !addonSubs) return;
-    for (let p = 0; p < prefSubs.length; p++) {
-      const s = addonSubs.find((x) => String(x.lang).toLowerCase() === prefSubs[p]);
-      if (s) {
-        autoDone.sub = true;
-        selectAddonSub(s, true);
-        return;
-      }
+    if (autoDone.sub) return improveAutoSub();
+    if (pick && pick.kind === 'addon' && !subsDone) return; // o addon da lembrada ainda pode responder
+    if (!settings.subtitlesAuto || !prefSubs.length || !addonSubs) return;
+    const best = choice.pick(rankedSubs(), prefSubs, { done: subsDone, waited: subsWaited });
+    if (best) {
+      autoDone.sub = true;
+      startAutoSub(best);
     }
+  }
+
+  // ---------- Qual legenda combina com este vídeo ----------
+  let release = choice.videoRelease(null);
+  let subFacts = {}; // o que se descobriu de cada legenda baixada: { problem, hi }
+  let autoSub = null; // escolha automática em curso; null = desligada ou escolhida pelo usuário
+  let playedAt = 0; // quando a imagem apareceu
+
+  function rankedSubs() {
+    const pick = rememberedSub();
+    return choice.rank(addonSubs || [], release, { facts: subFacts, remembered: pick && pick.kind === 'addon' ? pick : null });
+  }
+
+  function noteSub(key, facts) {
+    subFacts[key] = Object.assign({}, subFacts[key], facts);
+  }
+
+  // Enquanto a fonte nova não abre, videoEl.duration ainda é a do vídeo anterior.
+  let directUrl = ''; // endereço posto no vídeo, sem conversão
+  let lengthOf = ''; // endereço cuja duração já se conhece
+  const videoSeconds = () => (lengthOf && lengthOf === mediaUrl && videoEl.duration > 0 && isFinite(videoEl.duration) && !isTranscoding() ? videoEl.duration : 0);
+  const canSwap = () => !playedAt || Date.now() - playedAt < SUBS_SWAP_MS;
+
+  function fetchSub(s) {
+    return subs.load(s.url, server.subtitlesProxy(s.url));
+  }
+
+  // Do mesmo idioma da que está na tela.
+  function autoRivals(a) {
+    return rankedSubs().filter((r) => String(r.sub.lang).toLowerCase() === a.lang);
+  }
+
+  // kept: veio da lembrança do usuário; mantém o idioma, a não ser que o arquivo tenha problema.
+  function startAutoSub(item, kept) {
+    const a = { id: '', lang: '', kept: kept ? String(item.sub.lang).toLowerCase() : '', files: 0, total: 0, busy: false, got: {}, tried: {}, offered: false, told: false };
+    autoSub = a;
+    useAuto(a, item);
+  }
+
+  function useAuto(a, item) {
+    const lang = String(item.sub.lang).toLowerCase();
+    const key = choice.subKey(item.sub);
+    if (lang !== a.lang) a.files = 0; // outro idioma: conta de novo
+    a.lang = lang;
+    if (a.got[key]) showAuto(a, key);
+    else tryAutoSub(a, item);
+  }
+
+  function showAuto(a, key) {
+    a.id = key;
+    disableEmbeddedSubs();
+    currentSub = { kind: 'addon', id: key };
+    renderer.set(a.got[key].cues);
+    renderer.update(videoEl.currentTime);
+  }
+
+  // Olha de novo os arquivos já baixados (a duração do vídeo pode ter chegado depois deles).
+  function checkFiles(a) {
+    Object.keys(a.got).forEach((key) => {
+      noteSub(key, choice.checkFile(a.got[key].cues, videoSeconds(), a.got[key].sub.lang));
+    });
+  }
+
+  // Baixa, olha se o arquivo presta (forçada, de outra versão, letras trocadas) e, se não, tenta a próxima.
+  function tryAutoSub(a, item) {
+    const s = item.sub;
+    const key = choice.subKey(s);
+    a.busy = true;
+    a.files++;
+    a.total++;
+    a.tried[key] = true;
+    if (!a.id) currentSub = { kind: 'addon', id: key }; // o menu já mostra qual está vindo
+    fetchSub(s)
+      .then(
+        (cues) => {
+          if (autoSub === a) a.got[key] = { sub: s, cues: cues };
+        },
+        () => {
+          if (autoSub === a) noteSub(key, { problem: 'broken' });
+        }
+      )
+      .then(() => {
+        if (!alive || autoSub !== a) return;
+        a.busy = false;
+        settleAutoSub(a);
+      });
+  }
+
+  // Com o que se sabe agora: mostra a melhor das baixadas, baixa outra ou espera os addons que faltam.
+  function settleAutoSub(a) {
+    checkFiles(a);
+    const all = rankedSubs();
+    const keyOf = (r) => choice.subKey(r.sub);
+    const better = (r) => keyOf(r) !== a.id && choice.beats(all, autoPrefs(a), r, all.filter((x) => keyOf(x) === a.id)[0]);
+    // Primeira que chegou, ou melhor que a que está na tela.
+    all.filter((r) => a.got[keyOf(r)]).forEach((r) => {
+      if (better(r)) showAuto(a, keyOf(r));
+    });
+    const next = autoRivals(a)[0];
+    if (next && next.fit !== 'no' && !a.tried[keyOf(next)] && a.files < SUBS_MAX_FILES && better(next)) return tryAutoSub(a, next);
+    // As deste idioma não prestam: o próximo.
+    const mine = all.filter((r) => keyOf(r) === a.id)[0];
+    if (!mine || mine.fit === 'no') {
+      const b = a.total < SUBS_MAX_TOTAL && upgradeOf(a);
+      if (b) return useAuto(a, b);
+    }
+    if (mine) {
+      a.lang = String(mine.sub.lang).toLowerCase();
+      return;
+    }
+    currentSub = { kind: 'off' }; // um addon lento ainda pode trazer outra: improveAutoSub()
+    if (subsDone) noSub(a);
+  }
+
+  function noSub(a) {
+    if (!a.told) toast(t('Não foi possível baixar a legenda.'));
+    a.told = true;
+  }
+
+  // Idiomas em ordem; o da legenda lembrada vem antes dos outros.
+  function autoPrefs(a) {
+    const prefs = settings.subtitlesAuto ? (settings.subtitleLangs || []).map((x) => x.toLowerCase()) : [];
+    return a.kept ? [a.kept].concat(prefs.filter((x) => x !== a.kept)) : prefs;
+  }
+
+  function upgradeOf(a) {
+    return choice.upgrade(rankedSubs(), autoPrefs(a), a.id, { done: subsDone, waited: subsWaited, kept: !!a.kept });
+  }
+
+  // Outro addon respondeu depois da escolha: troca no comecinho do vídeo; depois só avisa.
+  function improveAutoSub() {
+    const a = autoSub;
+    if (!a || a.busy) return;
+    const best = upgradeOf(a);
+    if (!best) {
+      if (!a.id && subsDone) noSub(a);
+      return;
+    }
+    if (a.total >= SUBS_MAX_TOTAL) return;
+    if (!a.id || canSwap()) useAuto(a, best);
+    else offerBetter(a);
+  }
+
+  function offerBetter(a) {
+    if (a.offered) return;
+    a.offered = true;
+    toast(t('Há uma legenda que combina melhor com este vídeo. Veja em Legendas.'), 6000);
+  }
+
+  // A duração só se sabe depois de abrir o vídeo: confere de novo a que já está na tela.
+  function recheckAutoSub() {
+    const a = autoSub;
+    if (a && !a.busy && a.id && videoSeconds()) settleAutoSub(a);
   }
 
   // Áudio preferido configurado: lê as faixas uma vez, 20s depois de o vídeo começar.
@@ -286,6 +505,7 @@ function PlayerView(opts) {
 
   // ---------- Eventos do vídeo ----------
   videoEl.addEventListener('loadedmetadata', () => {
+    if (opening) return; // é a fonte anterior: o ponto guardado agora é da próxima
     if (pendingStart > 0) {
       try {
         videoEl.currentTime = pendingStart / 1000;
@@ -297,12 +517,16 @@ function PlayerView(opts) {
     }
     updateTimes();
     loadSegments();
+    lengthOf = directUrl;
+    recheckAutoSub();
   });
   videoEl.addEventListener('playing', () => {
     if (!hasPlayed) {
       scheduleAudioPick();
     }
     hasPlayed = true;
+    if (!playedAt) playedAt = Date.now();
+    if (audioLost) restoreAudio(8);
     showSpinner(false);
     message('');
     updatePlayBtn();
@@ -349,10 +573,98 @@ function PlayerView(opts) {
       reopenAt(videoEl.currentTime || lastT);
       return;
     }
-    if (!triedTranscode && server.isAvailable()) {
-      fail(t('A TV não conseguiu tocar este arquivo diretamente.'), true);
-    } else fail(t('A TV não conseguiu tocar este arquivo (formato ou codec não suportado).'));
+    const codecFail = () => {
+      if (!triedTranscode && server.isAvailable()) {
+        fail(t('A TV não conseguiu tocar este arquivo diretamente.'), true);
+      } else fail(t('A TV não conseguiu tocar este arquivo (formato ou codec não suportado).'));
+    };
+    // Torrent que nunca baixou nada: o problema é a fonte, não o formato. Não oferece conversão.
+    if (viaServer && !hasPlayed) {
+      const forUrl = mediaUrl;
+      server.torrentHealth(forUrl).then((hs) => {
+        if (!alive || forUrl !== mediaUrl) return;
+        if (hs && hs.downloaded === 0) deadSource(hs.peers);
+        else codecFail();
+      });
+      return;
+    }
+    codecFail();
   });
+
+  // Vigia o torrent até o vídeo começar: sem pessoas e sem dados depois de `limitMs`, avisa logo.
+  function watchTorrentHealth(limitMs) {
+    clearInterval(healthTimer);
+    if (!viaServer || !/\/[a-f0-9]{40}\//i.test(mediaUrl)) return;
+    const forUrl = mediaUrl;
+    const since = Date.now();
+    healthTimer = setInterval(() => {
+      if (!alive || forUrl !== mediaUrl || hasPlayed) {
+        clearInterval(healthTimer);
+        return;
+      }
+      server.torrentHealth(forUrl).then((hs) => {
+        if (!hs || !alive || forUrl !== mediaUrl || hasPlayed) return;
+        if (hs.downloaded > 0) {
+          clearInterval(healthTimer); // já está chegando dado: o resto é com o player
+          return;
+        }
+        const waited = Date.now() - since;
+        // Ninguém conectado no limite, ou gente conectada sem mandar nada por 3x o limite.
+        if ((hs.peers === 0 && waited > limitMs) || waited > limitMs * 3) {
+          clearInterval(healthTimer);
+          deadSource(hs.peers);
+        }
+      });
+    }, 3000);
+  }
+
+  function stopVideo() {
+    try {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function deadSource(peers) {
+    clearInterval(healthTimer);
+    log.info('Fonte sem dados', 'peers=' + peers, mediaUrl);
+    // Solta o player da TV na hora: ficar tentando abrir o stream pesa na memória da TV.
+    stopVideo();
+    server.removeTorrent(mediaUrl);
+    showSpinner(false);
+    const text = peers
+      ? t('Esta fonte tem pessoas conectadas, mas nenhuma está enviando o vídeo.')
+      : t('Ninguém está compartilhando esta fonte agora.');
+    const box = h('div', null, [text, h('small', { text: t('Escolha outra fonte, de preferência com mais seeds.') })]);
+    clear(msgEl);
+    msgEl.appendChild(box);
+    menu(
+      t('Fonte indisponível'),
+      [
+        { label: t('Escolher outra fonte'), value: 'src', checked: true },
+        { label: t('Esperar mais'), sub: t('Tenta de novo por até 1 minuto'), value: 'wait' },
+        { label: t('Voltar'), value: 'back' },
+      ],
+      {
+        center: true,
+        onPick: (v) => {
+          if (v === 'src') sourcesMenu();
+          else if (v === 'wait') {
+            message('');
+            showSpinner(true);
+            hasPlayed = false;
+            videoEl.autoplay = true;
+            directUrl = mediaUrl;
+            videoEl.src = mediaUrl;
+            watchTorrentHealth(60000);
+          } else router.pop();
+        },
+      }
+    );
+  }
 
   // ---------- Pular abertura / recapitulação / encerramento ----------
   let segments = [];
@@ -397,7 +709,7 @@ function PlayerView(opts) {
         doSkip();
         return;
       }
-      skipBtn.innerHTML = '<span class="ico">⏭</span>' + segLabel(seg);
+      skipBtn.innerHTML = ICON_NEXT + segLabel(seg);
       skipBox.classList.add('show');
       if (controlsOn) nav.focus(skipBtn, { noScroll: true });
     }
@@ -509,6 +821,7 @@ function PlayerView(opts) {
   let recoveries = 0;
   let lastRecoveryAt = 0;
   function watchdog() {
+    if (checkingSpeed) return;
     if (!alive || gaveUp || !hasPlayed || !mediaUrl || videoEl.paused || seekTarget !== null || videoEl.ended) {
       stuckSince = 0;
       return;
@@ -527,17 +840,78 @@ function PlayerView(opts) {
     const stuckFor = Date.now() - stuckSince;
     if (stuckFor > 15000) {
       stuckSince = 0;
-      if (recoveries >= 3) {
-        diag('travado-desisti');
-        gaveUp = true; // para de vigiar até o usuário escolher (antes reabria o aviso sem parar)
-        stuckMenu(pos);
+      // Torrent: se o download é mais lento que o vídeo, reconectar não adianta. Avisa logo.
+      if (viaServer && /\/[a-f0-9]{40}\//i.test(mediaUrl)) {
+        checkingSpeed = true;
+        const forUrl = mediaUrl;
+        server.torrentHealth(forUrl).then((hs) => {
+          checkingSpeed = false;
+          if (!alive || forUrl !== mediaUrl || gaveUp) return;
+          const dur = videoEl.duration;
+          const need = hs && hs.fileLength && isFinite(dur) && dur > 0 ? hs.fileLength / dur : 0;
+          if (need && hs.speed < need * 0.8) {
+            diag('lento ' + Math.round(hs.speed / 1024) + 'KB/s precisa ' + Math.round(need / 1024) + 'KB/s');
+            gaveUp = true;
+            slowSource(pos, hs.speed, need);
+          } else recover(pos);
+        });
         return;
       }
-      recoveries++;
-      lastRecoveryAt = Date.now();
-      diag('travado-recuperando#' + recoveries);
-      reopenAt(pos);
+      recover(pos);
     }
+  }
+
+  let checkingSpeed = false;
+  function mbps(bytesPerSec) {
+    return (Math.max(0, bytesPerSec) * 8 / 1e6).toFixed(1) + ' Mbps';
+  }
+
+  function slowSource(pos, speed, need) {
+    showSpinner(false);
+    try {
+      videoEl.pause();
+    } catch (e) {
+      /* ignore */
+    }
+    const box = h('div', null, [
+      t('Esta fonte está baixando a {have}, mas o vídeo precisa de {need}.', { have: mbps(speed), need: mbps(need) }),
+      h('small', { text: t('Escolha uma versão menor (ex.: 1080p em vez de 4K) ou com mais seeds.') }),
+    ]);
+    clear(msgEl);
+    msgEl.appendChild(box);
+    menu(
+      t('Fonte lenta demais'),
+      [
+        { label: t('Escolher outra fonte'), value: 'src', checked: true },
+        { label: t('Tentar de novo'), sub: t('Reabre o vídeo em {time}', { time: fmtTime(pos) }), value: 'retry' },
+        { label: t('Voltar'), value: 'back' },
+      ],
+      {
+        center: true,
+        onPick: (v) => {
+          message('');
+          if (v === 'retry') {
+            gaveUp = false;
+            recoveries = 0;
+            reopenAt(pos);
+          } else if (v === 'src') sourcesMenu();
+          else router.pop();
+        },
+      }
+    );
+  }
+
+  function recover(pos) {
+    if (recoveries >= 3) {
+      diag('travado-desisti');
+      gaveUp = true; // para de vigiar até o usuário escolher (antes reabria o aviso sem parar)
+      stuckMenu(pos);
+      return;
+    }
+    recoveries++;
+    lastRecoveryAt = Date.now();
+    diag('travado-recuperando#' + recoveries);
+    reopenAt(pos);
   }
 
   function isTranscoding() {
@@ -547,6 +921,7 @@ function PlayerView(opts) {
   function reopenAt(pos) {
     showSpinner(true);
     toast(t('Reconectando ao vídeo...'));
+    audioLost = currentAudio !== null;
     pendingStart = Math.max(0, pos - 1) * 1000;
     if (isTranscoding()) {
       try {
@@ -607,6 +982,7 @@ function PlayerView(opts) {
 
   function transcode() {
     triedTranscode = true;
+    audioLost = currentAudio !== null;
     const base = server.baseUrl();
     const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
     const q = ['mediaURL=' + encodeURIComponent(mediaUrl)];
@@ -614,7 +990,7 @@ function PlayerView(opts) {
     ['aac', 'mp3', 'ac3', 'eac3'].forEach((c) => q.push('audioCodecs=' + c));
     q.push('maxAudioChannels=6');
     const url = base + 'hlsv2/' + id + '/master.m3u8?' + q.join('&');
-    pendingStart = videoEl.currentTime * 1000 || pendingStart;
+    pendingStart = positionMs();
     showSpinner(true);
     message('');
     log.info('Transcodificando', url);
@@ -689,6 +1065,73 @@ function PlayerView(opts) {
 
   function showSpinner(on) {
     spinner.style.display = on ? '' : 'none';
+    // Legenda só depois da primeira imagem (a primeira fala aparecia em cima do carregamento).
+    el.classList.toggle('starting', on && !hasPlayed);
+    if (on === !!loadTimer) return;
+    clearInterval(loadTimer);
+    loadTimer = null;
+    loadEl.style.display = 'none';
+    if (!on) return;
+    loadSince = Date.now();
+    loadTimer = setInterval(loadStatus, 1000);
+  }
+
+  // ---------- O que está acontecendo enquanto carrega ----------
+  function showLoad(text, pct, info) {
+    loadText.textContent = text;
+    loadBar.style.display = pct === null ? 'none' : '';
+    if (pct !== null) loadFill.style.width = pct + '%';
+    loadInfo.textContent = info.filter(Boolean).join('  ·  ');
+    loadEl.style.display = 'block';
+  }
+
+  const mb = (bytes) => (bytes / 1048576).toFixed(1);
+
+  function runtimeSeconds() {
+    const d = videoEl.duration;
+    if (d > 0 && isFinite(d)) return d;
+    const r = String(meta.runtime || '');
+    const hours = r.match(/(\d+)\s*h/i);
+    const mins = r.match(/(\d+)\s*min/i);
+    return ((hours ? +hours[1] * 60 : 0) + (mins ? +mins[1] : 0)) * 60 || (opts.isSeries ? 2700 : 6600);
+  }
+
+  function loadStatus() {
+    const secs = Math.round((Date.now() - loadSince) / 1000);
+    const wait = t('{n} s', { n: secs });
+    if (secs < 2) return; // carregamento curto: só o círculo
+    if (opening) return showLoad(t('Abrindo a fonte...'), null, [wait]);
+    if (!viaServer || !server.torrentHash(mediaUrl)) return showLoad(t('Abrindo o vídeo...'), null, [wait]);
+    const forUrl = mediaUrl;
+    server.torrentHealth(forUrl).then((hs) => {
+      if (!alive || !loadTimer || forUrl !== mediaUrl) return;
+      if (!hs) return showLoad(t('Esperando o servidor do PC...'), null, [wait]);
+      const people = hs.peers === 1 ? t('1 pessoa conectada') : t('{n} pessoas conectadas', { n: hs.peers });
+      if (hasPlayed) {
+        const need = hs.fileLength / runtimeSeconds();
+        return showLoad(t('Carregando mais vídeo...'), null, [mbps(hs.speed), need ? t('o filme precisa de {x}', { x: mbps(need) }) : '', people]);
+      }
+      if (!hs.downloaded) {
+        return showLoad(hs.peers ? t('Conectado. Esperando os primeiros dados...') : t('Procurando quem tem o arquivo...'), null, [hs.peers ? people : '', wait]);
+      }
+      if (indexFor !== forUrl && hs.fileLength) {
+        indexFor = forUrl;
+        indexBytes = 0;
+        server.mp4IndexBytes(forUrl, hs.fileLength).then((n) => {
+          if (indexFor === forUrl) indexBytes = n;
+        });
+      }
+      // Estimativa do que a TV precisa para começar: o índice do arquivo e uns segundos de vídeo.
+      const goal = indexBytes + Math.max(3 * 1048576, (8 * hs.fileLength) / runtimeSeconds());
+      const left = goal - hs.downloaded;
+      if (left <= 0) return showLoad(t('Quase lá: a TV está preparando o vídeo...'), 100, [mbps(hs.speed), people, wait]);
+      showLoad(t('Baixando o começo do vídeo...'), Math.min(99, Math.round((100 * hs.downloaded) / goal)), [
+        t('{a} de ~{b} MB', { a: mb(hs.downloaded), b: mb(goal) }),
+        mbps(hs.speed),
+        people,
+        hs.speed > 20000 ? t('faltam ~{n} s', { n: Math.max(1, Math.round(left / hs.speed)) }) : '',
+      ]);
+    });
   }
 
   function message(text) {
@@ -700,7 +1143,7 @@ function PlayerView(opts) {
     const d = videoEl.duration;
     if (!(d > 0) || !isFinite(d)) return;
     if (seekTarget === null) {
-      seekTarget = videoEl.currentTime;
+      seekTarget = positionMs() / 1000;
       seekRepeats = 0;
     }
     seekRepeats++;
@@ -714,8 +1157,14 @@ function PlayerView(opts) {
     seekCommitTimer = setTimeout(commitSeek, 700);
   }
 
+  // Onde o vídeo está, ou onde vai começar se a fonte ainda está abrindo.
+  function positionMs() {
+    return opening ? pendingStart : videoEl.currentTime * 1000 || pendingStart;
+  }
+
   function commitSeek() {
     if (seekTarget === null) return;
+    if (opening) pendingStart = seekTarget * 1000; // com outra fonte abrindo, o pulo vale para ela
     try {
       videoEl.currentTime = seekTarget;
     } catch (e) {
@@ -741,6 +1190,7 @@ function PlayerView(opts) {
   }
 
   function selectEmbeddedAudio(index) {
+    audioLost = false;
     const native = videoEl.audioTracks;
     if (native && native.length > index) {
       for (let i = 0; i < native.length; i++) native[i].enabled = i === index;
@@ -752,6 +1202,18 @@ function PlayerView(opts) {
     luna('luna://com.webos.media', 'selectTrack', { mediaId: id, type: 'audio', index: index })
       .then(() => (currentAudio = index))
       .catch((e) => toast(t('Falha ao trocar áudio: {msg}', { msg: e.message })));
+  }
+
+  // Depois de reabrir o vídeo: o mediaId novo pode demorar um pouco para aparecer.
+  function restoreAudio(tries) {
+    if (!alive || !audioLost) return;
+    const native = videoEl.audioTracks;
+    if (!(native && native.length > currentAudio) && !mediaId()) {
+      if (tries > 1) setTimeout(() => restoreAudio(tries - 1), 500);
+      return;
+    }
+    audioLost = false;
+    selectEmbeddedAudio(currentAudio);
   }
 
   // O player da TV às vezes liga sozinho a legenda padrão do MKV; desliga assim que houver mediaId.
@@ -830,13 +1292,15 @@ function PlayerView(opts) {
     }
   }
 
+  // Escolhida pelo usuário (agora ou antes): fica como está.
   function selectAddonSub(s, silent) {
+    autoSub = null;
     disableEmbeddedSubs();
-    currentSub = { kind: 'addon', id: s.id || s.url };
-    subs
-      .load(s.url, server.subtitlesProxy(s.url))
+    const subId = choice.subKey(s);
+    currentSub = { kind: 'addon', id: subId };
+    fetchSub(s)
       .then((cues) => {
-        if (!alive || currentSub.id !== (s.id || s.url)) return;
+        if (!alive || currentSub.id !== subId) return;
         renderer.set(cues);
         if (!silent) toast(t('Legenda: {lang}', { lang: langName(s.lang) }));
       })
@@ -892,40 +1356,76 @@ function PlayerView(opts) {
       );
     }
     const pref = (settings.subtitleLangs || []).map((x) => x.toLowerCase());
-    const sorted = (addonSubs || []).slice().sort((a, b) => {
-      const ia = pref.indexOf(String(a.lang).toLowerCase());
-      const ib = pref.indexOf(String(b.lang).toLowerCase());
-      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-    });
-    sorted.slice(0, 60).forEach((s) =>
-      opts2.push({
-        label: langName(s.lang),
-        sub: s.addon || 'Addon',
-        value: { kind: 'addon', sub: s },
-        checked: currentSub.kind === 'addon' && currentSub.id === (s.id || s.url),
-      })
-    );
+    const ranked = rankedSubs();
+    const isOn = (r) => currentSub.kind === 'addon' && currentSub.id === choice.subKey(r.sub);
+    const short = choice.shortList(ranked, pref, isOn);
+    short.forEach((r) => opts2.push(subRow(r, isOn(r), pref[0])));
+    const total = Math.min(ranked.length, SUBS_LIST_MAX);
+    if (ranked.length > short.length) opts2.push({ label: t(total < ranked.length ? 'Mostrar mais ({n})' : 'Mostrar todas ({n})', { n: total }), sub: t('Outras versões e outros idiomas'), value: { kind: 'all' } });
     opts2.push({ label: t('Atraso da legenda: {n}s', { n: renderer.offset().toFixed(1) }), sub: t('Ajustar sincronia'), value: { kind: 'delay' } });
     opts2.push({ label: t('Tamanho: {n}%', { n: store.settings().subtitleSize || 100 }), value: { kind: 'size' } });
     menu(t('Legendas'), opts2, {
       empty: addonSubs === null ? t('Carregando legendas...') : t('Nenhuma legenda.'),
       onPick: (v) => {
-        if (v.kind === 'off' || v.kind === 'embedded' || v.kind === 'addon') autoDone.sub = true;
+        if (v.kind === 'off' || v.kind === 'embedded') {
+          autoDone.sub = true;
+          autoSub = null;
+        }
         if (v.kind === 'off') rememberSub({ kind: 'off' });
         else if (v.kind === 'embedded') {
           const tr = embedded.subs[v.index] || {};
           rememberSub({ kind: 'embedded', lang: tr.lang || '', label: tr.label || '' });
-        } else if (v.kind === 'addon') rememberSub({ kind: 'addon', lang: v.sub.lang || '' });
+        }
         if (v.kind === 'off') {
           disableEmbeddedSubs();
           renderer.clear();
           currentSub = { kind: 'off' };
         } else if (v.kind === 'embedded') selectEmbeddedSub(v.index);
-        else if (v.kind === 'addon') selectAddonSub(v.sub);
+        else if (v.kind === 'addon') pickSub(v.item);
+        else if (v.kind === 'all') allSubsMenu();
         else if (v.kind === 'delay') delayMenu();
         else if (v.kind === 'size') sizeMenu();
       },
     });
+  }
+
+  function pickSub(item) {
+    autoDone.sub = true;
+    rememberSub(choice.memory(item, video.id, release));
+    selectAddonSub(item.sub);
+  }
+
+  const SUB_FIT = {
+    good: 'Combina com este vídeo', unknown: 'Pode sair do tempo', weak: 'De outra versão do vídeo',
+    episode: 'De outro episódio', year: 'De outro filme (ano diferente)', forced: 'Só falas estrangeiras', cam: 'De gravação no cinema', file: 'Arquivo com problema',
+  };
+
+  // Uma linha do menu: em cima o que diferencia a legenda; embaixo se combina, o idioma e o addon.
+  function subRow(r, on, mainLang) {
+    const name = langName(r.sub.lang);
+    const main = String(r.sub.lang).toLowerCase() === mainLang;
+    const what = fixSymbols(choice.describe(r, release)) || t('Versão não informada');
+    return {
+      label: (main ? '' : name + ' · ') + what,
+      sub: [t(SUB_FIT[r.why || r.fit]), r.hi ? t('Descreve sons') : '', main ? name : '', r.sub.addon || 'Addon'].filter(Boolean).join(' · '),
+      value: { kind: 'addon', item: r },
+      checked: on,
+    };
+  }
+
+  // Todas as legendas, o idioma preferido primeiro. As de nome igual ganham a resolução e, se preciso, um número.
+  function allSubsMenu() {
+    const pref = (settings.subtitleLangs || []).map((x) => x.toLowerCase());
+    const isOn = (r) => currentSub.kind === 'addon' && currentSub.id === choice.subKey(r.sub);
+    const rows = choice.fullList(rankedSubs(), pref, SUBS_LIST_MAX, isOn).map((r) => subRow(r, isOn(r), pref[0]));
+    const seen = {};
+    rows.forEach((row) => {
+      const res = row.value.item.rel.res;
+      if (res && row.label.indexOf(String(res)) < 0) row.label += ' · ' + res + 'p';
+      seen[row.label] = (seen[row.label] || 0) + 1;
+      if (seen[row.label] > 1) row.label += ' (' + seen[row.label] + ')';
+    });
+    menu(t('Todas as legendas'), rows, { onPick: (v) => pickSub(v.item) });
   }
 
   function delayMenu() {
@@ -955,8 +1455,8 @@ function PlayerView(opts) {
 
   function sourcesMenu() {
     const list = (opts.streams || []).map((s, i) => ({
-      label: ((s.name || s.addon || '') + '').replace(/\n/g, ' '),
-      sub: ((s.title || s.description || '') + '').replace(/\n/g, ' · '),
+      label: fixSymbols(s.name || s.addon).replace(/\n/g, ' '),
+      sub: fixSymbols(s.title || s.description).replace(/\n/g, ' · '),
       value: i,
       checked: s === stream,
     }));
@@ -966,7 +1466,7 @@ function PlayerView(opts) {
         if (!s || s === stream) return;
         if (server.needsServer(s) && !server.isAvailable()) return toast(t('Essa fonte precisa do servidor do PC.'));
         saveProgress();
-        pendingStart = videoEl.currentTime * 1000;
+        pendingStart = positionMs();
         stream = s;
         triedTranscode = false;
         autoDone = { sub: false, audio: false };
@@ -1004,7 +1504,7 @@ function PlayerView(opts) {
   // ---------- Progresso ----------
   function saveProgress() {
     const d = videoEl.duration;
-    if (!(d > 0) || !isFinite(d) || !videoEl.currentTime) return;
+    if (!(d > 0) || !isFinite(d) || !videoEl.currentTime || opening) return;
     const delta = watchedDelta;
     watchedDelta = 0;
     if (meta.id === 'dev') return; // teste de desenvolvimento: não mexe na biblioteca
@@ -1113,6 +1613,9 @@ function PlayerView(opts) {
       clearInterval(saveTimer);
       clearInterval(watchTimer);
       clearInterval(statusTimer);
+      clearInterval(healthTimer);
+      clearInterval(loadTimer);
+      clearTimeout(subsTimer);
       clearTimeout(hideTimer);
       clearTimeout(seekCommitTimer);
       disableEmbeddedSubs();
@@ -1123,6 +1626,8 @@ function PlayerView(opts) {
       } catch (e) {
         /* ignore */
       }
+      // Saiu do player: o torrent não precisa ficar procurando gente no PC.
+      if (viaServer) server.removeTorrent(mediaUrl);
     },
   };
 }
