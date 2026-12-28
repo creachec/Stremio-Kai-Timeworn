@@ -422,7 +422,7 @@ function DetailsView(type, id, opts) {
 
     // ---------- Medir velocidade ----------
     // O PC mede a velocidade real de cada fonte torrent por até ~15 s, 3 de cada vez (cada torrent abre
-    // até 8 conexões; muitas juntas lotam a tabela de conexões da operadora e derrubam a internet da casa).
+    // várias conexões; muitas juntas podem lotar a tabela de conexões da operadora e derrubar a internet da casa).
     // A TV só pede pedacinhos espalhados do arquivo (512 KB): o PC baixa trechos de verdade sem a TV
     // guardar o vídeo na memória. Fonte sem resposta em 8 s é descartada mais cedo.
     const MEASURE_PARALLEL = 3;
