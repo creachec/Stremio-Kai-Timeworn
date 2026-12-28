@@ -44,6 +44,8 @@ function DetailsView(type, id, opts) {
   let mode = 'none';
   let season = null;
   let streamsVideo = null;
+  let stopMeasuring = null;
+  let playingHash = ''; // torrent que o player abriu: a medição não pode encerrá-lo
   let alive = true;
   let watchBtn = null;
   let libBtn = null;
@@ -422,21 +424,25 @@ function DetailsView(type, id, opts) {
     }
 
     // ---------- Medir velocidade ----------
-    // O PC mede a velocidade real de cada fonte torrent por até ~15 s, 3 de cada vez (cada torrent abre
-    // até 8 conexões; muitas juntas lotam a tabela de conexões da operadora e derrubam a internet da casa).
-    // A TV só pede pedacinhos espalhados do arquivo (512 KB): o PC baixa trechos de verdade sem a TV
-    // guardar o vídeo na memória. Fonte sem resposta em 8 s é descartada mais cedo.
-    const MEASURE_PARALLEL = 3;
-    const MEASURE_MAX = 30;
-    const MEASURE_MS = 15000;
-    const DEAD_MS = 8000;
+    // O PC mede a velocidade real das fontes torrent mais promissoras, UMA de cada vez, por até ~18 s.
+    // Um torrent tenta conexões novas sem parar (a maioria das pessoas não responde); vários juntos passam do
+    // que a tabela de conexões (NAT) do modem/operadora aguenta e, com a rede travada, nenhuma fonte consegue
+    // pessoas. Uma por vez fica igual a assistir.
+    const MEASURE_PARALLEL = 1;
+    const MEASURE_MAX = 10;
+    const MEASURE_MS = 18000;
+    // Uma fonte boa pode levar ~10 s para achar a primeira pessoa (trackers + metadados): antes disso não é morta.
+    const DEAD_MS = 18000;
     const MAX_ITEM_MS = MEASURE_MS + 3000; // pior caso de uma fonte (tempo de medir + última leitura)
     let measuring = false;
     let stopRequested = false;
+    stopMeasuring = () => measuring && measureSpeeds();
     const run = { total: 0, done: 0, spent: 0, inflight: [], queue: [], shownSecs: Infinity, timer: null };
 
     // ---------- Velocidades medidas (guardadas por 3 dias, sobrevivem a reiniciar a TV) ----------
-    const SPEED_KEY = 'speedCache';
+    // A primeira versão guardava o pico, bem acima do que a fonte sustenta.
+    const SPEED_KEY = 'speedCache2';
+    store.set('speedCache', null);
     const SPEED_TTL = 3 * 24 * 3600 * 1000;
 
     function loadSpeeds() {
@@ -449,11 +455,13 @@ function DetailsView(type, id, opts) {
       return out;
     }
 
-    function saveSpeed(s, speed) {
+    const CACHED_SPEED = 1e9; // ordena "já no PC" acima de qualquer velocidade medida
+
+    function saveSpeed(s, r) {
       const key = server.streamKey(s);
       if (!key) return;
       const cache = loadSpeeds();
-      cache[key] = { s: speed, at: Date.now() };
+      cache[key] = { s: r.speed, at: Date.now(), cached: !!r.cached };
       // Limita o tamanho (localStorage da TV é pequeno): fica com as 400 mais recentes.
       const keys = Object.keys(cache).sort((a, b) => cache[b].at - cache[a].at);
       keys.slice(400).forEach((k) => delete cache[k]);
@@ -475,39 +483,63 @@ function DetailsView(type, id, opts) {
       items.forEach((el) => {
         const c = cache[server.streamKey(el.__stream)];
         if (!c) return;
-        el.__speed = c.s;
-        speedTag(el, el.__stream, { speed: c.s }, ago(Date.now() - c.at));
+        el.__speed = c.cached ? CACHED_SPEED : c.s;
+        speedTag(el, el.__stream, { speed: c.s, cached: c.cached }, ago(Date.now() - c.at));
         any = true;
       });
       if (any) reorderByMeasured();
     }
 
-    function pullChunk(url, offset) {
-      const x = new XMLHttpRequest();
-      try {
-        x.open('GET', url);
-        x.setRequestHeader('Range', 'bytes=' + offset + '-' + (offset + 524287));
-        x.responseType = 'arraybuffer';
-        x.timeout = 4000;
-        x.send();
-      } catch (e) {
-        /* ignore */
-      }
-      return x;
+    // Lê o arquivo do começo, em pedaços seguidos, como o player faz: mede o que a fonte sustenta, e o começo
+    // já fica no PC para quando esta fonte for escolhida.
+    const PULL_BYTES = 4 * 1024 * 1024;
+    function pull(url, onBytes) {
+      let offset = 0;
+      let x = null;
+      let stopped = false;
+      const next = () => {
+        if (stopped) return;
+        let seen = 0;
+        x = new XMLHttpRequest();
+        x.onprogress = (e) => {
+          onBytes(Math.max(0, e.loaded - seen));
+          seen = Math.max(seen, e.loaded);
+        };
+        x.onload = () => {
+          const n = (x.response && x.response.byteLength) || 0;
+          if (n > seen) onBytes(n - seen);
+          offset += PULL_BYTES;
+          if (x.status === 206 && n === PULL_BYTES) next();
+        };
+        x.onerror = () => setTimeout(next, 1000);
+        try {
+          x.open('GET', url);
+          x.setRequestHeader('Range', 'bytes=' + offset + '-' + (offset + PULL_BYTES - 1));
+          x.responseType = 'arraybuffer';
+          x.send();
+        } catch (e) {
+          /* ignore */
+        }
+      };
+      next();
+      return () => {
+        stopped = true;
+        if (x) x.abort();
+      };
     }
 
     function measureOne(s) {
       const seriesInfo = isSeries() ? { season: video.season, episode: video.episode } : null;
-      // Fonte morta não consegue nem ser aberta (o servidor espera os dados do torrent): desiste em DEAD_MS.
+      // O servidor só abre depois dos metadados do torrent: espera no máximo o tempo da medição.
       return server
-        .toPlayable(s, seriesInfo, { createTimeout: DEAD_MS })
+        .toPlayable(s, seriesInfo, { createTimeout: MEASURE_MS })
         .then((res) => {
           const url = res.url;
-          let best = 0;
           let peers = 0;
-          let got = 0;
-          let i = 0;
-          let req = pullChunk(url, 0);
+          let served = 0; // bytes que o servidor entregou (baixados agora ou já no disco do PC)
+          let first = null; // primeira leitura com dados vindos de pessoas: { at, bytes }
+          let last = null;
+          const stop = pull(url, (n) => (served += n));
           return new Promise((resolve) => {
             const started = Date.now();
             let tick = null;
@@ -516,33 +548,34 @@ function DetailsView(type, id, opts) {
               if (done) return;
               done = true;
               clearInterval(tick);
-              req.abort();
-              // Encerra o torrent medido: se o usuário escolher esta fonte, o player abre de novo.
-              server.removeTorrent(url);
+              stop();
+              // Encerra o torrent medido, a não ser que o player tenha acabado de abrir esta mesma fonte.
+              if (server.torrentHash(url) !== playingHash) server.removeTorrent(url);
               resolve(result);
             };
+            const note = (hs) => {
+              if (!hs) return;
+              peers = Math.max(peers, hs.peers);
+              if (!hs.downloaded) return;
+              last = { at: Date.now(), bytes: hs.downloaded };
+              if (!first) first = last;
+            };
+            // Média desde os primeiros dados (não o pico): é o que o filme vai ter para tocar.
+            const sustained = () => (first && last.at - first.at >= 2000 ? ((last.bytes - first.bytes) * 1000) / (last.at - first.at) : 0);
             tick = setInterval(() => {
               if (!alive || streamsVideo !== video || stopRequested) return finish(null);
-              server.torrentHealth(url).then((hs) => {
-                if (!hs) return;
-                best = Math.max(best, hs.speed);
-                peers = Math.max(peers, hs.peers);
-                got = Math.max(got, hs.downloaded);
-              });
               const elapsed = Date.now() - started;
-              if (elapsed >= DEAD_MS && !peers && !got) return finish({ speed: 0, peers: 0 });
-              req.abort();
-              i++;
-              req = pullChunk(url, i * 24 * 1024 * 1024);
-              if (elapsed >= MEASURE_MS) {
-                clearInterval(tick);
-                // Última leitura depois do tempo, para não perder a aceleração do final.
-                server.torrentHealth(url).then((hs) => {
-                  if (hs) best = Math.max(best, hs.speed);
-                  finish({ speed: best, peers: Math.max(peers, hs ? hs.peers : 0) });
-                });
-              }
-            }, 2500);
+              if (elapsed >= DEAD_MS && !peers && !first && !served) return finish({ speed: 0, peers: 0 });
+              if (elapsed < MEASURE_MS) return server.torrentHealth(url).then(note);
+              clearInterval(tick);
+              server.torrentHealth(url).then((hs) => {
+                note(hs);
+                const speed = sustained();
+                // Entregou bastante quase sem baixar: o vídeo já está no PC (ex.: fonte que você já assistiu).
+                const cached = served >= 3 * PULL_BYTES && speed < 64 * 1024;
+                finish({ speed: speed, peers: peers, cached: cached });
+              });
+            }, 1000);
           });
         })
         .catch(() => ({ speed: 0, peers: 0 }));
@@ -556,6 +589,7 @@ function DetailsView(type, id, opts) {
     }
 
     function speedTag(el, s, r, when) {
+      if (r.cached) return setSpeedTag(el, when ? t('já no PC') + ' · ' + when : t('já no PC'), 'ok');
       const mbpsVal = (r.speed * 8) / 1e6;
       const need = streamMbps(s);
       const ok = need ? mbpsVal >= need * 1.2 : mbpsVal >= 8;
@@ -577,7 +611,7 @@ function DetailsView(type, id, opts) {
     }
 
     // Tempo restante: o que falta de cada fonte em medição + as da fila (pela média das já medidas),
-    // dividido pelas 3 medições paralelas. Nunca sobe na tela (só desce), para não confundir.
+    // dividido pelas medições paralelas. Nunca sobe na tela (só desce), para não confundir.
     function measureProgress() {
       const now = Date.now();
       const left = run.total - run.done;
@@ -595,6 +629,7 @@ function DetailsView(type, id, opts) {
 
     function measureSpeeds() {
       if (measuring) {
+        if (stopRequested) return;
         stopRequested = true;
         speedBtn.textContent = '■ ' + t('Parando...');
         measureProgress();
@@ -606,14 +641,15 @@ function DetailsView(type, id, opts) {
         .filter((el) => el.offsetParent !== null && !el.classList.contains('disabled') && el.__stream && server.needsServer(el.__stream));
       // Fonte que o addon já diz ter 0 seeds não é medida (não tem quem envie).
       candidates.filter((el) => streamSeeds(el.__stream) === 0).forEach((el) => setSpeedTag(el, t('0 seeds'), 'warn'));
-      // Mede só as MEASURE_MAX mais promissoras (mais seeds para o peso do arquivo): listas com 100+ fontes
-      // levariam 10 min, e as boas quase sempre estão entre as primeiras.
-      const queue = candidates
+      // As mais promissoras primeiro (mais seeds para o peso do arquivo), MEASURE_MAX por vez.
+      const ranked = candidates
         .filter((el) => streamSeeds(el.__stream) !== 0)
         .map((el, i) => ({ el: el, i: i, f: fluency(el.__stream) }))
         .sort((a, b) => b.f - a.f || a.i - b.i)
-        .slice(0, MEASURE_MAX)
         .map((x) => x.el);
+      // Pula as já medidas: "Medir mais 10" continua de onde parou. Se tudo já foi medido, começa de novo.
+      const pending = ranked.filter((el) => typeof el.__speed !== 'number');
+      const queue = (pending.length ? pending : ranked).slice(0, MEASURE_MAX);
       if (!queue.length) return toast(t('Nenhuma fonte torrent para medir.'));
       measuring = true;
       stopRequested = false;
@@ -642,9 +678,9 @@ function DetailsView(type, id, opts) {
           if (r) {
             run.done++;
             run.spent += Date.now() - t0;
-            el.__speed = r.speed;
+            el.__speed = r.cached ? CACHED_SPEED : r.speed;
             speedTag(el, el.__stream, r);
-            saveSpeed(el.__stream, r.speed);
+            saveSpeed(el.__stream, r);
             reorderByMeasured();
           }
           return worker();
@@ -655,7 +691,8 @@ function DetailsView(type, id, opts) {
       Promise.all(workers).then(() => {
         clearInterval(run.timer);
         measuring = false;
-        speedBtn.textContent = '⚡ ' + t('Medir velocidade');
+        const left = ranked.filter((el) => typeof el.__speed !== 'number').length;
+        speedBtn.textContent = '⚡ ' + (left ? t('Medir mais {n}', { n: Math.min(MEASURE_MAX, left) }) : t('Medir velocidade'));
         if (!alive || streamsVideo !== video) return;
         // Fontes que ficaram na fila (parou no meio) perdem a etiqueta.
         Array.prototype.slice.call(list.querySelectorAll('.stream')).forEach((el) => {
@@ -666,7 +703,8 @@ function DetailsView(type, id, opts) {
         status();
         list.scrollTop = 0;
         const first = firstVisibleItem();
-        if (first) nav.focus(first);
+        if (!first) return; // parou porque o player abriu
+        nav.focus(first);
         const anyFast = Array.prototype.slice.call(list.querySelectorAll('.stream')).some((el) => el.__speed > 0);
         toast(anyFast ? t('Fontes reordenadas pela velocidade medida.') : t('Nenhuma das fontes medidas está baixando.'));
       });
@@ -746,6 +784,7 @@ function DetailsView(type, id, opts) {
   function play(video, stream, all) {
     const li = stremio.libraryItem(meta.id);
     const resumeMs = li && li.state && li.state.video_id === video.id ? li.state.timeOffset : 0;
+    playingHash = server.streamKey(stream).split(':')[0];
     const start = (ms) => openPlayer({ meta: meta, video: video, stream: stream, streams: all, startTime: ms, isSeries: isSeries() });
     if (resumeMs > 30000) {
       menu(
@@ -807,7 +846,10 @@ function DetailsView(type, id, opts) {
 
   return {
     el: el,
+    // Abriu o player: medir outras fontes ao mesmo tempo disputaria a internet com o filme.
+    onHide: () => stopMeasuring && stopMeasuring(),
     onShow: () => {
+      playingHash = '';
       if (meta && watchBtn) updateButtons();
       loadVisibleImages(panel, 300);
     },

@@ -68,6 +68,11 @@ function PlayerView(opts) {
   const buttons = h('div.p-buttons', { 'data-group': '' }, [playBtn, audioBtn, subsBtn, srcBtn, nextBtn]);
   const spinner = h('div.p-center', null, h('div.spinner'));
   const msgEl = h('div.p-msg');
+  const loadText = h('div.l-text');
+  const loadFill = h('i');
+  const loadBar = h('div.l-bar', null, loadFill);
+  const loadInfo = h('div.l-info');
+  const loadEl = h('div.p-load', null, [loadText, loadBar, loadInfo]);
   const skipFill = h('i');
   const skipBtn = h('div.btn', { focusable: true, onSelect: () => doSkip() });
   const skipBox = h('div.p-skip', null, [skipBtn, h('div.bar', null, skipFill)]);
@@ -75,7 +80,7 @@ function PlayerView(opts) {
     h('div.p-top', null, [titleEl, clockEl]),
     h('div.p-bottom', null, [bar, h('div.p-times', null, [curTimeEl, h('div.spacer'), durEl]), buttons]),
   ]);
-  const el = h('div.view.player', null, [videoEl, subsEl, overlay, skipBox, spinner, msgEl]);
+  const el = h('div.view.player', null, [videoEl, subsEl, overlay, skipBox, spinner, loadEl, msgEl]);
 
   const renderer = subs.Renderer(subsEl);
   substyle.apply(subsEl, settings);
@@ -104,6 +109,11 @@ function PlayerView(opts) {
   let hlsRetries = 0;
   let pausedAt = 0;
   let healthTimer = null;
+  let loadTimer = null;
+  let loadSince = 0;
+  let opening = false; // esperando o PC dizer o endereço do vídeo
+  let indexFor = '';
+  let indexBytes = 0;
 
   const seriesInfo = () => (opts.isSeries ? { season: video.season, episode: video.episode } : null);
 
@@ -125,6 +135,9 @@ function PlayerView(opts) {
     clearInterval(healthTimer);
     const previousUrl = viaServer ? mediaUrl : '';
     setTitle();
+    hasPlayed = false;
+    opening = true;
+    showSpinner(false); // recomeça a contagem do carregamento
     showSpinner(true);
     message('');
     embedded = null;
@@ -146,6 +159,7 @@ function PlayerView(opts) {
         if (previousUrl && server.torrentHash(previousUrl) !== server.torrentHash(res.url)) server.removeTorrent(previousUrl);
         mediaUrl = res.url;
         viaServer = res.viaServer;
+        opening = false;
         log.info('Tocando', mediaUrl);
         // Só src + autoplay, como o player oficial do Stremio no webOS: load()/play() extras
         // faziam a TV abrir o stream duas vezes.
@@ -856,6 +870,73 @@ function PlayerView(opts) {
 
   function showSpinner(on) {
     spinner.style.display = on ? '' : 'none';
+    // Legenda só depois da primeira imagem (a primeira fala aparecia em cima do carregamento).
+    el.classList.toggle('starting', on && !hasPlayed);
+    if (on === !!loadTimer) return;
+    clearInterval(loadTimer);
+    loadTimer = null;
+    loadEl.style.display = 'none';
+    if (!on) return;
+    loadSince = Date.now();
+    loadTimer = setInterval(loadStatus, 1000);
+  }
+
+  // ---------- O que está acontecendo enquanto carrega ----------
+  function showLoad(text, pct, info) {
+    loadText.textContent = text;
+    loadBar.style.display = pct === null ? 'none' : '';
+    if (pct !== null) loadFill.style.width = pct + '%';
+    loadInfo.textContent = info.filter(Boolean).join('  ·  ');
+    loadEl.style.display = 'block';
+  }
+
+  const mb = (bytes) => (bytes / 1048576).toFixed(1);
+
+  function runtimeSeconds() {
+    const d = videoEl.duration;
+    if (d > 0 && isFinite(d)) return d;
+    const r = String(meta.runtime || '');
+    const hours = r.match(/(\d+)\s*h/i);
+    const mins = r.match(/(\d+)\s*min/i);
+    return ((hours ? +hours[1] * 60 : 0) + (mins ? +mins[1] : 0)) * 60 || (opts.isSeries ? 2700 : 6600);
+  }
+
+  function loadStatus() {
+    const secs = Math.round((Date.now() - loadSince) / 1000);
+    const wait = t('{n} s', { n: secs });
+    if (secs < 2) return; // carregamento curto: só o círculo
+    if (opening) return showLoad(t('Abrindo a fonte...'), null, [wait]);
+    if (!viaServer || !server.torrentHash(mediaUrl)) return showLoad(t('Abrindo o vídeo...'), null, [wait]);
+    const forUrl = mediaUrl;
+    server.torrentHealth(forUrl).then((hs) => {
+      if (!alive || !loadTimer || forUrl !== mediaUrl) return;
+      if (!hs) return showLoad(t('Esperando o servidor do PC...'), null, [wait]);
+      const people = hs.peers === 1 ? t('1 pessoa conectada') : t('{n} pessoas conectadas', { n: hs.peers });
+      if (hasPlayed) {
+        const need = hs.fileLength / runtimeSeconds();
+        return showLoad(t('Carregando mais vídeo...'), null, [mbps(hs.speed), need ? t('o filme precisa de {x}', { x: mbps(need) }) : '', people]);
+      }
+      if (!hs.downloaded) {
+        return showLoad(hs.peers ? t('Conectado. Esperando os primeiros dados...') : t('Procurando quem tem o arquivo...'), null, [hs.peers ? people : '', wait]);
+      }
+      if (indexFor !== forUrl && hs.fileLength) {
+        indexFor = forUrl;
+        indexBytes = 0;
+        server.mp4IndexBytes(forUrl, hs.fileLength).then((n) => {
+          if (indexFor === forUrl) indexBytes = n;
+        });
+      }
+      // Estimativa do que a TV precisa para começar: o índice do arquivo e uns segundos de vídeo.
+      const goal = indexBytes + Math.max(3 * 1048576, (8 * hs.fileLength) / runtimeSeconds());
+      const left = goal - hs.downloaded;
+      if (left <= 0) return showLoad(t('Quase lá: a TV está preparando o vídeo...'), 100, [mbps(hs.speed), people, wait]);
+      showLoad(t('Baixando o começo do vídeo...'), Math.min(99, Math.round((100 * hs.downloaded) / goal)), [
+        t('{a} de ~{b} MB', { a: mb(hs.downloaded), b: mb(goal) }),
+        mbps(hs.speed),
+        people,
+        hs.speed > 20000 ? t('faltam ~{n} s', { n: Math.max(1, Math.round(left / hs.speed)) }) : '',
+      ]);
+    });
   }
 
   function message(text) {
@@ -1294,6 +1375,7 @@ function PlayerView(opts) {
       clearInterval(watchTimer);
       clearInterval(statusTimer);
       clearInterval(healthTimer);
+      clearInterval(loadTimer);
       clearTimeout(hideTimer);
       clearTimeout(seekCommitTimer);
       disableEmbeddedSubs();

@@ -257,12 +257,46 @@ export function torrentHealth(mediaUrl) {
       const f = m[2] != null && Array.isArray(r.files) ? r.files[+m[2]] : null;
       return {
         peers: r.peers || 0,
+        sending: r.unchoked || 0,
         downloaded: r.downloaded || 0,
         speed: r.downloadSpeed || 0,
         fileLength: (f && f.length) || 0,
       };
     })
     .catch(() => null);
+}
+
+// Tamanho do índice (moov) de um MP4, lido dos primeiros bytes. A TV só mostra a primeira imagem depois de
+// ler o índice inteiro, que muitas vezes fica no fim do arquivo. 0 = não é MP4 ou não deu para saber.
+export function mp4IndexBytes(mediaUrl, fileLength) {
+  return new Promise((resolve) => {
+    const x = new XMLHttpRequest();
+    x.open('GET', mediaUrl);
+    x.setRequestHeader('Range', 'bytes=0-4095');
+    x.responseType = 'arraybuffer';
+    x.timeout = 60000;
+    x.onerror = x.ontimeout = x.onabort = () => resolve(0);
+    x.onload = () => {
+      try {
+        const d = new DataView(x.response);
+        let pos = 0;
+        while (pos + 16 <= d.byteLength) {
+          let size = d.getUint32(pos);
+          const type = String.fromCharCode(d.getUint8(pos + 4), d.getUint8(pos + 5), d.getUint8(pos + 6), d.getUint8(pos + 7));
+          if (pos === 0 && type !== 'ftyp') break;
+          if (type === 'moov') return resolve(size);
+          if (size === 1) size = d.getUint32(pos + 8) * 4294967296 + d.getUint32(pos + 12);
+          if (size < 8) break;
+          pos += size;
+          if (type === 'mdat') return resolve(Math.max(0, fileLength - pos));
+        }
+      } catch (e) {
+        /* ignore */
+      }
+      resolve(0);
+    };
+    x.send();
+  });
 }
 
 // Encerra o torrent no PC na hora (senão ele fica 1–2 min procurando gente e ocupando o NAT da casa).
