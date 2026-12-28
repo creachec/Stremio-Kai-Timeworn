@@ -30,10 +30,14 @@ export function HomeView() {
   const board = { failed: 0 };
 
   function renderContinue() {
+    // A fileira é refeita: guarda o cartão em foco para o controle não ficar sem nada selecionado ao voltar.
+    const focused = nav.current();
+    const focusId = focused && cwRow.contains(focused) ? focused.__cwId : null;
     clear(cwRow);
     const items = stremio.continueWatching().slice(0, 20);
     if (!items.length) {
       cwRow.style.display = 'none';
+      if (focusId) nav.focusFirst(el);
       return;
     }
     cwRow.style.display = '';
@@ -43,20 +47,24 @@ export function HomeView() {
       const s = it.state;
       const ep = episodeLabel(s.video_id, it._id);
       const bg = /^tt\d+/.test(it._id) ? hero.background(it._id) : it.poster;
-      track.appendChild(
-        card(
-          { name: it.name, poster: it.poster },
-          {
-            wide: true,
-            image: bg,
-            title: it.name + (ep ? ' · ' + ep : ''),
-            progress: s.duration ? s.timeOffset / s.duration : 0,
-            onSelect: () => openDetails(it.type, it._id, { videoId: s.video_id, autoStreams: true }),
-          }
-        )
+      const c = card(
+        { name: it.name, poster: it.poster },
+        {
+          wide: true,
+          image: bg,
+          title: it.name + (ep ? ' · ' + ep : ''),
+          progress: s.duration ? s.timeOffset / s.duration : 0,
+          onSelect: () => openDetails(it.type, it._id, { videoId: s.video_id, autoStreams: true }),
+        }
       );
+      c.__cwId = it._id;
+      track.appendChild(c);
     });
     cwRow.appendChild(track);
+    if (focusId) {
+      const cards = Array.prototype.slice.call(track.children);
+      nav.focus(cards.filter((c) => c.__cwId === focusId)[0] || cards[0]);
+    }
     loadVisibleImages(cwRow);
   }
 
