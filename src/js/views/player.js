@@ -4,6 +4,7 @@ import * as nav from '../lib/nav.js';
 import { KEY } from '../lib/nav.js';
 import { luna, hasLuna, closeHeavyBackgroundApps } from '../lib/luna.js';
 import * as subs from '../lib/subs.js';
+import * as choice from '../lib/subchoice.js';
 import * as substyle from '../lib/substyle.js';
 import * as store from '../lib/store.js';
 import { fixSymbols } from '../lib/glyphs.js';
@@ -24,6 +25,13 @@ const HLS_IDLE_MS = 100000;
 // Torrent sem ninguém conectado e sem nenhum byte depois desse tempo: fonte morta.
 // (Uma fonte boa acha pessoas em poucos segundos; antes a TV esperava o player desistir e oferecia conversão inútil.)
 const DEAD_SOURCE_MS = 20000;
+// Legenda automática: quanto esperar os addons lentos quando nenhuma que chegou combina com o vídeo.
+const SUBS_WAIT_MS = 4000;
+// Trocar sozinho por uma melhor só no comecinho do vídeo; depois, só avisa.
+const SUBS_SWAP_MS = 60000;
+const SUBS_LIST_MAX = 200; // linhas em "todas as legendas"
+const SUBS_MAX_TOTAL = 9; // com os outros idiomas
+const SUBS_MAX_FILES = 3; // arquivos baixados na escolha automática, por idioma
 const LANG_NAMES = {
   por: 'Português', pob: 'Português (BR)', pt: 'Português', 'pt-br': 'Português (BR)', eng: 'Inglês', en: 'Inglês',
   spa: 'Espanhol', es: 'Espanhol', jpn: 'Japonês', ja: 'Japonês', fre: 'Francês', fra: 'Francês', fr: 'Francês',
@@ -116,6 +124,8 @@ function PlayerView(opts) {
   let indexBytes = 0;
 
   const seriesInfo = () => (opts.isSeries ? { season: video.season, episode: video.episode } : null);
+  // O que se sabe do vídeo, para escolher a legenda.
+  const releaseInfo = () => (opts.isSeries ? seriesInfo() : { title: meta.name, year: parseInt(meta.releaseInfo || meta.year, 10) || 0 });
 
   function setTitle() {
     clear(titleEl);
@@ -143,6 +153,12 @@ function PlayerView(opts) {
     embedded = null;
     tracksPromise = null;
     addonSubs = null;
+    release = choice.videoRelease(stream, releaseInfo());
+    subFacts = {};
+    autoSub = null;
+    lengthOf = '';
+    directUrl = '';
+    playedAt = 0;
     renderer.clear();
     currentSub = { kind: 'off' };
     segments = [];
@@ -165,6 +181,7 @@ function PlayerView(opts) {
         // faziam a TV abrir o stream duas vezes.
         hasPlayed = false;
         videoEl.autoplay = true;
+        directUrl = mediaUrl;
         videoEl.src = mediaUrl;
         watchTorrentHealth(DEAD_SOURCE_MS);
         freeBackgroundMemory();
@@ -197,17 +214,36 @@ function PlayerView(opts) {
     return tracksPromise;
   }
 
+  let subsDone = false;
+  let subsWaited = false; // já esperou o bastante pelos addons lentos
+  let subsTimer = null;
   function loadSubtitles() {
     const forVideo = video;
     addonSubs = null;
+    subsDone = false;
+    subsWaited = false;
+    clearTimeout(subsTimer);
+    subsTimer = null;
     addons
       .fetchSubtitles(meta.type, video.id, {}, (list) => {
         if (!alive || forVideo !== video) return;
         addonSubs = (addonSubs || []).concat(list);
+        if (list.length && !subsTimer) {
+          subsTimer = setTimeout(() => {
+            if (!alive || forVideo !== video) return;
+            subsWaited = true;
+            autoPick();
+          }, SUBS_WAIT_MS);
+        }
         autoPick();
       })
       .catch(() => {
         if (!addonSubs) addonSubs = [];
+      })
+      .then(() => {
+        if (!alive || forVideo !== video) return;
+        subsDone = true;
+        autoPick();
       });
   }
 
@@ -279,10 +315,12 @@ function PlayerView(opts) {
       if (pick.kind === 'off' || (pick.kind === 'embedded' && server.isAvailable())) {
         autoDone.sub = true;
       } else if (pick.kind === 'addon' && addonSubs) {
-        const s = addonSubs.find((x) => String(x.lang).toLowerCase() === String(pick.lang).toLowerCase());
-        if (s) {
+        // A mesma legenda, se ainda existe; senão a melhor do mesmo idioma.
+        const r = choice.recall(rankedSubs(), pick, video.id, { done: subsDone, video: release });
+        if (r) {
           autoDone.sub = true;
-          selectAddonSub(s, true);
+          if (r.exact) selectAddonSub(r.item.sub, true);
+          else startAutoSub(r.item, true);
         }
       }
     }
@@ -294,15 +332,167 @@ function PlayerView(opts) {
         if (idx > 0) selectEmbeddedAudio(idx);
       }
     }
-    if (autoDone.sub || !settings.subtitlesAuto || !prefSubs.length || !addonSubs) return;
-    for (let p = 0; p < prefSubs.length; p++) {
-      const s = addonSubs.find((x) => String(x.lang).toLowerCase() === prefSubs[p]);
-      if (s) {
-        autoDone.sub = true;
-        selectAddonSub(s, true);
-        return;
-      }
+    if (autoDone.sub) return improveAutoSub();
+    if (pick && pick.kind === 'addon' && !subsDone) return; // o addon da lembrada ainda pode responder
+    if (!settings.subtitlesAuto || !prefSubs.length || !addonSubs) return;
+    const best = choice.pick(rankedSubs(), prefSubs, { done: subsDone, waited: subsWaited });
+    if (best) {
+      autoDone.sub = true;
+      startAutoSub(best);
     }
+  }
+
+  // ---------- Qual legenda combina com este vídeo ----------
+  let release = choice.videoRelease(null);
+  let subFacts = {}; // o que se descobriu de cada legenda baixada: { problem, hi }
+  let autoSub = null; // escolha automática em curso; null = desligada ou escolhida pelo usuário
+  let playedAt = 0; // quando a imagem apareceu
+
+  function rankedSubs() {
+    const pick = rememberedSub();
+    return choice.rank(addonSubs || [], release, { facts: subFacts, remembered: pick && pick.kind === 'addon' ? pick : null });
+  }
+
+  function noteSub(key, facts) {
+    subFacts[key] = Object.assign({}, subFacts[key], facts);
+  }
+
+  // Enquanto a fonte nova não abre, videoEl.duration ainda é a do vídeo anterior.
+  let directUrl = ''; // endereço posto no vídeo, sem conversão
+  let lengthOf = ''; // endereço cuja duração já se conhece
+  const videoSeconds = () => (lengthOf && lengthOf === mediaUrl && videoEl.duration > 0 && isFinite(videoEl.duration) && !isTranscoding() ? videoEl.duration : 0);
+  const canSwap = () => !playedAt || Date.now() - playedAt < SUBS_SWAP_MS;
+
+  function fetchSub(s) {
+    return subs.load(s.url, server.subtitlesProxy(s.url));
+  }
+
+  // Do mesmo idioma da que está na tela.
+  function autoRivals(a) {
+    return rankedSubs().filter((r) => String(r.sub.lang).toLowerCase() === a.lang);
+  }
+
+  // kept: veio da lembrança do usuário; mantém o idioma, a não ser que o arquivo tenha problema.
+  function startAutoSub(item, kept) {
+    const a = { id: '', lang: '', kept: kept ? String(item.sub.lang).toLowerCase() : '', files: 0, total: 0, busy: false, got: {}, tried: {}, offered: false, told: false };
+    autoSub = a;
+    useAuto(a, item);
+  }
+
+  function useAuto(a, item) {
+    const lang = String(item.sub.lang).toLowerCase();
+    const key = choice.subKey(item.sub);
+    if (lang !== a.lang) a.files = 0; // outro idioma: conta de novo
+    a.lang = lang;
+    if (a.got[key]) showAuto(a, key);
+    else tryAutoSub(a, item);
+  }
+
+  function showAuto(a, key) {
+    a.id = key;
+    disableEmbeddedSubs();
+    currentSub = { kind: 'addon', id: key };
+    renderer.set(a.got[key].cues);
+    renderer.update(videoEl.currentTime);
+  }
+
+  // Olha de novo os arquivos já baixados (a duração do vídeo pode ter chegado depois deles).
+  function checkFiles(a) {
+    Object.keys(a.got).forEach((key) => {
+      noteSub(key, choice.checkFile(a.got[key].cues, videoSeconds(), a.got[key].sub.lang));
+    });
+  }
+
+  // Baixa, olha se o arquivo presta (forçada, de outra versão, letras trocadas) e, se não, tenta a próxima.
+  function tryAutoSub(a, item) {
+    const s = item.sub;
+    const key = choice.subKey(s);
+    a.busy = true;
+    a.files++;
+    a.total++;
+    a.tried[key] = true;
+    if (!a.id) currentSub = { kind: 'addon', id: key }; // o menu já mostra qual está vindo
+    fetchSub(s)
+      .then(
+        (cues) => {
+          if (autoSub === a) a.got[key] = { sub: s, cues: cues };
+        },
+        () => {
+          if (autoSub === a) noteSub(key, { problem: 'broken' });
+        }
+      )
+      .then(() => {
+        if (!alive || autoSub !== a) return;
+        a.busy = false;
+        settleAutoSub(a);
+      });
+  }
+
+  // Com o que se sabe agora: mostra a melhor das baixadas, baixa outra ou espera os addons que faltam.
+  function settleAutoSub(a) {
+    checkFiles(a);
+    const all = rankedSubs();
+    const keyOf = (r) => choice.subKey(r.sub);
+    const better = (r) => keyOf(r) !== a.id && choice.beats(all, autoPrefs(a), r, all.filter((x) => keyOf(x) === a.id)[0]);
+    // Primeira que chegou, ou melhor que a que está na tela.
+    all.filter((r) => a.got[keyOf(r)]).forEach((r) => {
+      if (better(r)) showAuto(a, keyOf(r));
+    });
+    const next = autoRivals(a)[0];
+    if (next && next.fit !== 'no' && !a.tried[keyOf(next)] && a.files < SUBS_MAX_FILES && better(next)) return tryAutoSub(a, next);
+    // As deste idioma não prestam: o próximo.
+    const mine = all.filter((r) => keyOf(r) === a.id)[0];
+    if (!mine || mine.fit === 'no') {
+      const b = a.total < SUBS_MAX_TOTAL && upgradeOf(a);
+      if (b) return useAuto(a, b);
+    }
+    if (mine) {
+      a.lang = String(mine.sub.lang).toLowerCase();
+      return;
+    }
+    currentSub = { kind: 'off' }; // um addon lento ainda pode trazer outra: improveAutoSub()
+    if (subsDone) noSub(a);
+  }
+
+  function noSub(a) {
+    if (!a.told) toast(t('Não foi possível baixar a legenda.'));
+    a.told = true;
+  }
+
+  // Idiomas em ordem; o da legenda lembrada vem antes dos outros.
+  function autoPrefs(a) {
+    const prefs = settings.subtitlesAuto ? (settings.subtitleLangs || []).map((x) => x.toLowerCase()) : [];
+    return a.kept ? [a.kept].concat(prefs.filter((x) => x !== a.kept)) : prefs;
+  }
+
+  function upgradeOf(a) {
+    return choice.upgrade(rankedSubs(), autoPrefs(a), a.id, { done: subsDone, waited: subsWaited, kept: !!a.kept });
+  }
+
+  // Outro addon respondeu depois da escolha: troca no comecinho do vídeo; depois só avisa.
+  function improveAutoSub() {
+    const a = autoSub;
+    if (!a || a.busy) return;
+    const best = upgradeOf(a);
+    if (!best) {
+      if (!a.id && subsDone) noSub(a);
+      return;
+    }
+    if (a.total >= SUBS_MAX_TOTAL) return;
+    if (!a.id || canSwap()) useAuto(a, best);
+    else offerBetter(a);
+  }
+
+  function offerBetter(a) {
+    if (a.offered) return;
+    a.offered = true;
+    toast(t('Há uma legenda que combina melhor com este vídeo. Veja em Legendas.'), 6000);
+  }
+
+  // A duração só se sabe depois de abrir o vídeo: confere de novo a que já está na tela.
+  function recheckAutoSub() {
+    const a = autoSub;
+    if (a && !a.busy && a.id && videoSeconds()) settleAutoSub(a);
   }
 
   // Áudio preferido configurado: lê as faixas uma vez, 20s depois de o vídeo começar.
@@ -326,12 +516,15 @@ function PlayerView(opts) {
     }
     updateTimes();
     loadSegments();
+    lengthOf = directUrl;
+    recheckAutoSub();
   });
   videoEl.addEventListener('playing', () => {
     if (!hasPlayed) {
       scheduleAudioPick();
     }
     hasPlayed = true;
+    if (!playedAt) playedAt = Date.now();
     if (audioLost) restoreAudio(8);
     showSpinner(false);
     message('');
@@ -463,6 +656,7 @@ function PlayerView(opts) {
             showSpinner(true);
             hasPlayed = false;
             videoEl.autoplay = true;
+            directUrl = mediaUrl;
             videoEl.src = mediaUrl;
             watchTorrentHealth(60000);
           } else router.pop();
@@ -1091,13 +1285,15 @@ function PlayerView(opts) {
     }
   }
 
+  // Escolhida pelo usuário (agora ou antes): fica como está.
   function selectAddonSub(s, silent) {
+    autoSub = null;
     disableEmbeddedSubs();
-    currentSub = { kind: 'addon', id: s.id || s.url };
-    subs
-      .load(s.url, server.subtitlesProxy(s.url))
+    const subId = choice.subKey(s);
+    currentSub = { kind: 'addon', id: subId };
+    fetchSub(s)
       .then((cues) => {
-        if (!alive || currentSub.id !== (s.id || s.url)) return;
+        if (!alive || currentSub.id !== subId) return;
         renderer.set(cues);
         if (!silent) toast(t('Legenda: {lang}', { lang: langName(s.lang) }));
       })
@@ -1153,40 +1349,76 @@ function PlayerView(opts) {
       );
     }
     const pref = (settings.subtitleLangs || []).map((x) => x.toLowerCase());
-    const sorted = (addonSubs || []).slice().sort((a, b) => {
-      const ia = pref.indexOf(String(a.lang).toLowerCase());
-      const ib = pref.indexOf(String(b.lang).toLowerCase());
-      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-    });
-    sorted.slice(0, 60).forEach((s) =>
-      opts2.push({
-        label: langName(s.lang),
-        sub: s.addon || 'Addon',
-        value: { kind: 'addon', sub: s },
-        checked: currentSub.kind === 'addon' && currentSub.id === (s.id || s.url),
-      })
-    );
+    const ranked = rankedSubs();
+    const isOn = (r) => currentSub.kind === 'addon' && currentSub.id === choice.subKey(r.sub);
+    const short = choice.shortList(ranked, pref, isOn);
+    short.forEach((r) => opts2.push(subRow(r, isOn(r), pref[0])));
+    const total = Math.min(ranked.length, SUBS_LIST_MAX);
+    if (ranked.length > short.length) opts2.push({ label: t(total < ranked.length ? 'Mostrar mais ({n})' : 'Mostrar todas ({n})', { n: total }), sub: t('Outras versões e outros idiomas'), value: { kind: 'all' } });
     opts2.push({ label: t('Atraso da legenda: {n}s', { n: renderer.offset().toFixed(1) }), sub: t('Ajustar sincronia'), value: { kind: 'delay' } });
     opts2.push({ label: t('Tamanho: {n}%', { n: store.settings().subtitleSize || 100 }), value: { kind: 'size' } });
     menu(t('Legendas'), opts2, {
       empty: addonSubs === null ? t('Carregando legendas...') : t('Nenhuma legenda.'),
       onPick: (v) => {
-        if (v.kind === 'off' || v.kind === 'embedded' || v.kind === 'addon') autoDone.sub = true;
+        if (v.kind === 'off' || v.kind === 'embedded') {
+          autoDone.sub = true;
+          autoSub = null;
+        }
         if (v.kind === 'off') rememberSub({ kind: 'off' });
         else if (v.kind === 'embedded') {
           const tr = embedded.subs[v.index] || {};
           rememberSub({ kind: 'embedded', lang: tr.lang || '', label: tr.label || '' });
-        } else if (v.kind === 'addon') rememberSub({ kind: 'addon', lang: v.sub.lang || '' });
+        }
         if (v.kind === 'off') {
           disableEmbeddedSubs();
           renderer.clear();
           currentSub = { kind: 'off' };
         } else if (v.kind === 'embedded') selectEmbeddedSub(v.index);
-        else if (v.kind === 'addon') selectAddonSub(v.sub);
+        else if (v.kind === 'addon') pickSub(v.item);
+        else if (v.kind === 'all') allSubsMenu();
         else if (v.kind === 'delay') delayMenu();
         else if (v.kind === 'size') sizeMenu();
       },
     });
+  }
+
+  function pickSub(item) {
+    autoDone.sub = true;
+    rememberSub(choice.memory(item, video.id, release));
+    selectAddonSub(item.sub);
+  }
+
+  const SUB_FIT = {
+    good: 'Combina com este vídeo', unknown: 'Pode sair do tempo', weak: 'De outra versão do vídeo',
+    episode: 'De outro episódio', year: 'De outro filme (ano diferente)', forced: 'Só falas estrangeiras', cam: 'De gravação no cinema', file: 'Arquivo com problema',
+  };
+
+  // Uma linha do menu: em cima o que diferencia a legenda; embaixo se combina, o idioma e o addon.
+  function subRow(r, on, mainLang) {
+    const name = langName(r.sub.lang);
+    const main = String(r.sub.lang).toLowerCase() === mainLang;
+    const what = fixSymbols(choice.describe(r, release)) || t('Versão não informada');
+    return {
+      label: (main ? '' : name + ' · ') + what,
+      sub: [t(SUB_FIT[r.why || r.fit]), r.hi ? t('Descreve sons') : '', main ? name : '', r.sub.addon || 'Addon'].filter(Boolean).join(' · '),
+      value: { kind: 'addon', item: r },
+      checked: on,
+    };
+  }
+
+  // Todas as legendas, o idioma preferido primeiro. As de nome igual ganham a resolução e, se preciso, um número.
+  function allSubsMenu() {
+    const pref = (settings.subtitleLangs || []).map((x) => x.toLowerCase());
+    const isOn = (r) => currentSub.kind === 'addon' && currentSub.id === choice.subKey(r.sub);
+    const rows = choice.fullList(rankedSubs(), pref, SUBS_LIST_MAX, isOn).map((r) => subRow(r, isOn(r), pref[0]));
+    const seen = {};
+    rows.forEach((row) => {
+      const res = row.value.item.rel.res;
+      if (res && row.label.indexOf(String(res)) < 0) row.label += ' · ' + res + 'p';
+      seen[row.label] = (seen[row.label] || 0) + 1;
+      if (seen[row.label] > 1) row.label += ' (' + seen[row.label] + ')';
+    });
+    menu(t('Todas as legendas'), rows, { onPick: (v) => pickSub(v.item) });
   }
 
   function delayMenu() {
@@ -1376,6 +1608,7 @@ function PlayerView(opts) {
       clearInterval(statusTimer);
       clearInterval(healthTimer);
       clearInterval(loadTimer);
+      clearTimeout(subsTimer);
       clearTimeout(hideTimer);
       clearTimeout(seekCommitTimer);
       disableEmbeddedSubs();

@@ -13,7 +13,9 @@
     "logs": "node tools/devlog-server.mjs",
     "release": "node tools/release.mjs",
     "serve": "node tools/serve.mjs",
-    "ship": "node tools/publish.mjs"
+    "ship": "node tools/publish.mjs",
+    "test": "node --test \"tools/test/*.test.mjs\"",
+    "test:player": "node tools/test/player/run.mjs"
   },
   "devDependencies": {
     "@babel/core": "^7.28.0",
