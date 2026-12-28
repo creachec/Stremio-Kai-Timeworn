@@ -18,12 +18,16 @@ const media = HTMLMediaElement.prototype;
 let now = 0;
 let length = NaN;
 Object.defineProperty(media, 'duration', { get: () => length });
-Object.defineProperty(media, 'currentTime', { get: () => now, set: (v) => (now = v) });
+const opened = []; // cada endereço aberto
+const jumps = []; // cada pulo (s)
+Object.defineProperty(media, 'currentTime', { get: () => now, set: (v) => jumps.push((now = v)) });
 Object.defineProperty(media, 'paused', { get: () => !(length > 0) });
 Object.defineProperty(media, 'src', {
   get: () => '',
   set(v) {
+    opened.push(v);
     length = NaN;
+    now = 0;
     setTimeout(() => {
       length = /long/.test(v) ? 7200 : /short/.test(v) ? 2400 : 7000;
       this.dispatchEvent(new Event('loadedmetadata'));
@@ -41,6 +45,8 @@ new MutationObserver(() => {
 }).observe(document.getElementById('toast'), { childList: true, subtree: true, characterData: true });
 
 window.K = {
+  opened: opened,
+  jumps: jumps,
   toasts: toasts,
   // Texto da legenda neste segundo.
   at(s) {
@@ -65,5 +71,5 @@ window.go = async (o) => {
   await server.check();
   await addons.load(true);
   router.push({ el: document.createElement('div') });
-  openPlayer({ isSeries: !!o.series, meta: { id: 'dev', type: 'movie', name: 'X' }, video: o.series || { id: 'dev' }, stream: o.streams[0], streams: o.streams, startTime: 0 });
+  openPlayer({ isSeries: !!o.series, meta: { id: 'dev', type: 'movie', name: 'X' }, video: o.series || { id: 'dev' }, stream: o.streams[0], streams: o.streams, startTime: o.startTime || 0 });
 };

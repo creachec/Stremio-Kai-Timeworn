@@ -1,4 +1,4 @@
-// Legendas no player de verdade, num navegador sem janela, com addons e servidor do PC de mentira.
+// Legendas e ponto de início no player de verdade, num navegador sem janela, com addons e servidor do PC de mentira.
 // Rodar: npm run test:player [parte do nome]. Usa o Edge do Windows, ou o navegador (Chromium) de BROWSER.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -62,6 +62,7 @@ function answer(port, u, send) {
   if ((m = u.match(/^\/sub\/(\w+)\.srt/)) && m[1] !== '404') return text(FILES[m[1]] || srt(FULL, 'S' + m[1]));
   if (port === 5298 && u === '/settings') return json({ values: { serverVersion: 'x' } });
   if (port === 5298 && u.startsWith('/tracks/')) return setTimeout(() => json([{ type: 'video', codec: 'H264' }, { type: 'audio', lang: 'eng', codec: 'AAC' }, { type: 'text', lang: 'eng', codec: 'SRT', label: '' }]), 1500);
+  if (port === 5298 && u.endsWith('/create')) return setTimeout(() => json({ guessedFileIdx: 0 }), 2500);
   if (www[u]) return send(200, u === '/' ? 'text/html' : 'text/javascript', www[u]);
   send(404, 'text/plain', '');
 }
@@ -69,7 +70,7 @@ const servers = [5298, 5299].map((port) =>
   http
     .createServer((q, r) =>
       answer(port, decodeURIComponent(q.url), (code, type, body) => {
-        r.writeHead(code, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' });
+        r.writeHead(code, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
         r.end(body);
       })
     )
@@ -114,6 +115,8 @@ await cdp('Page.enable');
 
 const source = (name, file = 'v') => ({ behaviorHints: { filename: name }, name: name, title: name, url: `http://${IP}:5299/${file}.mkv` });
 const BLURAY = source(SPARKS + '.mkv');
+// Sem o número do arquivo: o servidor do PC leva 2,5 s para dizer o endereço.
+const TORRENT = { name: 'TORRENT', title: 'TORRENT', infoHash: 'a'.repeat(40), sources: [] };
 
 async function open(o) {
   await cdp('Page.navigate', { url: `http://${IP}:5299/` });
@@ -201,6 +204,27 @@ const CASES = {
     await open({ addons: ['web', 'late7s'] });
     await shows('S71');
     await shows('S73');
+  },
+  async 'trocar de fonte antes de começar não perde o ponto'() {
+    await open({ addons: [], startTime: 1200000, streams: [BLURAY, TORRENT] });
+    await sleep(100);
+    await click('Fontes');
+    await click('TORRENT');
+    await until(async () => (await run('K.opened')).length === 2, 8000);
+    await sleep(1500);
+    assert.deepEqual(await run('K.jumps'), [1200]);
+  },
+  async 'avançar enquanto a outra fonte abre vale para ela'() {
+    await open({ addons: [], streams: [BLURAY, TORRENT] });
+    await sleep(1500);
+    await run('K.at(1500)');
+    await click('Fontes');
+    await click('TORRENT');
+    await sleep(100);
+    await run("(() => { const e = new Event('keydown', { bubbles: true }); e.keyCode = 417; document.body.dispatchEvent(e); })()");
+    await until(async () => (await run('K.opened')).length === 2, 8000);
+    await sleep(1500);
+    assert.deepEqual(await run('K.jumps'), [1510, 1510]);
   },
 };
 

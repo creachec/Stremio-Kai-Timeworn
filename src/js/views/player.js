@@ -505,6 +505,7 @@ function PlayerView(opts) {
 
   // ---------- Eventos do vídeo ----------
   videoEl.addEventListener('loadedmetadata', () => {
+    if (opening) return; // é a fonte anterior: o ponto guardado agora é da próxima
     if (pendingStart > 0) {
       try {
         videoEl.currentTime = pendingStart / 1000;
@@ -989,7 +990,7 @@ function PlayerView(opts) {
     ['aac', 'mp3', 'ac3', 'eac3'].forEach((c) => q.push('audioCodecs=' + c));
     q.push('maxAudioChannels=6');
     const url = base + 'hlsv2/' + id + '/master.m3u8?' + q.join('&');
-    pendingStart = videoEl.currentTime * 1000 || pendingStart;
+    pendingStart = positionMs();
     showSpinner(true);
     message('');
     log.info('Transcodificando', url);
@@ -1142,7 +1143,7 @@ function PlayerView(opts) {
     const d = videoEl.duration;
     if (!(d > 0) || !isFinite(d)) return;
     if (seekTarget === null) {
-      seekTarget = videoEl.currentTime;
+      seekTarget = positionMs() / 1000;
       seekRepeats = 0;
     }
     seekRepeats++;
@@ -1156,8 +1157,14 @@ function PlayerView(opts) {
     seekCommitTimer = setTimeout(commitSeek, 700);
   }
 
+  // Onde o vídeo está, ou onde vai começar se a fonte ainda está abrindo.
+  function positionMs() {
+    return opening ? pendingStart : videoEl.currentTime * 1000 || pendingStart;
+  }
+
   function commitSeek() {
     if (seekTarget === null) return;
+    if (opening) pendingStart = seekTarget * 1000; // com outra fonte abrindo, o pulo vale para ela
     try {
       videoEl.currentTime = seekTarget;
     } catch (e) {
@@ -1459,7 +1466,7 @@ function PlayerView(opts) {
         if (!s || s === stream) return;
         if (server.needsServer(s) && !server.isAvailable()) return toast(t('Essa fonte precisa do servidor do PC.'));
         saveProgress();
-        pendingStart = videoEl.currentTime * 1000;
+        pendingStart = positionMs();
         stream = s;
         triedTranscode = false;
         autoDone = { sub: false, audio: false };
@@ -1497,7 +1504,7 @@ function PlayerView(opts) {
   // ---------- Progresso ----------
   function saveProgress() {
     const d = videoEl.duration;
-    if (!(d > 0) || !isFinite(d) || !videoEl.currentTime) return;
+    if (!(d > 0) || !isFinite(d) || !videoEl.currentTime || opening) return;
     const delta = watchedDelta;
     watchedDelta = 0;
     if (meta.id === 'dev') return; // teste de desenvolvimento: não mexe na biblioteca
