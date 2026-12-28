@@ -162,13 +162,32 @@ export function fetchStreams(type, id, onAddon) {
   ).then((all) => all.reduce((acc, x) => acc.concat(x), []));
 }
 
+// Cada addon de legenda escreve o idioma de um jeito (SubDL: "BR_PT"/"Brazillian Portuguese", SubSource:
+// "brazilian_portuguese", outros: "pt-BR", "Portuguese"...). Normaliza para os códigos ISO 639-2 do Stremio,
+// senão a legenda não é reconhecida como pt-BR.
+const LANG_ALIASES = [
+  [/^(pob|pb|ptbr|pt[-_ ]?br|br[-_ ]?pt)$|brazil+ian|brasil/i, 'pob'],
+  [/^(por|pt|pt[-_ ]?pt|portuguese|portugu[eê]s)$/i, 'por'],
+  [/^(eng|en|english|en[-_ ]?(us|gb))$/i, 'eng'],
+  [/^(spa|es|spanish|espa[nñ]ol|es[-_ ]?(es|mx|419))$|latin/i, 'spa'],
+  [/^(fre|fra|fr|french)$/i, 'fre'],
+  [/^(ita|it|italian)$/i, 'ita'],
+  [/^(ger|deu|de|german)$/i, 'ger'],
+];
+
+export function normalizeLang(code) {
+  const c = String(code || '').trim();
+  for (let i = 0; i < LANG_ALIASES.length; i++) if (LANG_ALIASES[i][0].test(c)) return LANG_ALIASES[i][1];
+  return c;
+}
+
 // onAddon(lista) é chamado a cada addon que responde, para não esperar o mais lento.
 export function fetchSubtitles(type, id, extra, onAddon) {
   const sources = withResource('subtitles', type, id);
   return Promise.all(
     sources.map((a) =>
       getJSON(url(a, 'subtitles', type, id, extra), { timeout: 15000 })
-        .then((r) => ((r && r.subtitles) || []).map((s) => Object.assign({ addon: a.manifest.name }, s)))
+        .then((r) => ((r && r.subtitles) || []).map((s) => Object.assign({ addon: a.manifest.name }, s, { lang: normalizeLang(s.lang) })))
         .catch(() => [])
         .then((list) => {
           if (onAddon) onAddon(list);
